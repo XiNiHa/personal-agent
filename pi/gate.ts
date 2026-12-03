@@ -39,6 +39,7 @@ const inherited = v.strictObject({
 });
 export function decide(name: string, args: Record<string, unknown>, peers: string[] = []) {
   if (concealed.includes(name)) return ["block", "Use sandboxed bash instead."] as const;
+  if (name === "vault") return ["allow", "Vault code requested by trusted tool"] as const;
   if (["bash", "read", "edit", "write", "commit", "notify", "done", "tool_search"].includes(name))
     return ["allow", "Scoped tool"] as const;
   if (name.startsWith("mcp__calendar_")) return ["allow", "Calendar approval"] as const;

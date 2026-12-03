@@ -58,6 +58,7 @@ test(
     set -eu
     if printenv T3_MCP_BEARER_TOKEN >/dev/null; then exit 1; fi
     test ! -e "$HOME/agent/marker"
+    test ! -e /run/personal-agent-vault.sock
     for path in ../../.state ../../.git ../../shared/secrets secrets AGENTS.md .; do
       test -r "$path"
       test ! -w "$path"

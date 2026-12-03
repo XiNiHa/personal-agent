@@ -65,6 +65,7 @@ args=(
   --proc /proc --dev /dev --tmpfs /tmp --tmpfs /tmp/work --tmpfs /run --dir /run/pi-cache --dir /tmp/pi-output
   --ro-bind /usr /usr --ro-bind /etc /etc
   --ro-bind-try /run/systemd/resolve /run/systemd/resolve
+  --ro-bind-try /run/personal-agent-vault.sock /run/personal-agent-vault.sock
   # The home directory starts empty; only what follows is put back.
   --tmpfs "$home"
 )

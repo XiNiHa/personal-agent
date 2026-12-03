@@ -17,6 +17,7 @@ test("gate allowlist and defaults", () => {
     "edit",
     "done",
     "notify",
+    "vault",
     "commit",
     "tool_search",
     "mcp__calendar_a__list",

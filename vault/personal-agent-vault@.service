@@ -1,0 +1,27 @@
+[Unit]
+Description=Personal agent vault request
+CollectMode=inactive-or-failed
+
+[Service]
+ExecStart=/usr/bin/node /usr/local/lib/personal-agent-vault/vault.ts serve
+User=personal-agent-vault
+StateDirectory=personal-agent-vault
+StateDirectoryMode=0700
+UMask=0077
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+RuntimeMaxSec=15s
+NoNewPrivileges=yes
+PrivateNetwork=yes
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictSUIDSGID=yes
+CapabilityBoundingSet=
+LimitCORE=0

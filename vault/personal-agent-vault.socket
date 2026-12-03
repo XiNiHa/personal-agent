@@ -1,0 +1,12 @@
+[Unit]
+Description=Personal agent vault
+
+[Socket]
+ListenStream=/run/personal-agent-vault.sock
+Accept=yes
+SocketUser=@OWNER@
+SocketMode=0600
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target
