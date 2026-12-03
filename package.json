@@ -9,7 +9,7 @@
     "format": "oxfmt",
     "lint": "oxlint --deny-warnings",
     "typecheck": "tsc --noEmit",
-    "test": "node --test",
+    "test": "env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE node --test",
     "prepare": "husky"
   },
   "dependencies": {
