@@ -157,3 +157,26 @@ test("DST gaps shift forward and folds select the first instant; validity uses e
     assert.equal(list(plan, at + 3600001, {}).length, 0);
   }
 });
+
+test("a woken persona sees the work handed to it, until it is done or exhausted", () => {
+  const plan = fixture();
+  const at = local("2026-12-07T11:00");
+  let state: State = recordAttempts({}, list(plan, at, {}), at);
+  assert.deepEqual(list(plan, at + 1000, state), []);
+  assert.deepEqual(
+    list(plan, at + 1000, state, true).map((item) => [item.id, item.status]),
+    [["routine:brief", "due"]],
+  );
+  const done = complete(plan, state, "home", "routine:brief", at);
+  assert.deepEqual(list(plan, at + 1000, done, true), []);
+  for (const minutes of [30, 60]) {
+    const now = at + minutes * 60_000;
+    state = recordAttempts(state, list(plan, now, state), now);
+  }
+  const later = at + 90 * 60_000;
+  assert.deepEqual(
+    list(plan, later, state).map((item) => item.status),
+    ["failed"],
+  );
+  assert.deepEqual(list(plan, later, state, true), []);
+});

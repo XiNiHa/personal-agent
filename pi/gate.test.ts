@@ -16,6 +16,7 @@ test("gate allowlist and defaults", () => {
     "bash",
     "write",
     "edit",
+    "due",
     "done",
     "notify",
     "vault",
@@ -78,6 +79,7 @@ test("CLI arguments keep option-like input literal and bind the session persona"
     cliArgs("notify", { title: "--workspace", body: "text", link: "url" }, root, cwd),
     ["notify", "--title=--workspace", "--body=text", "--link=url", "--", "worker"],
   );
+  assert.deepEqual(cliArgs("due", {}, root, cwd), ["due", "list", "--owed", "--persona", "worker"]);
   assert.deepEqual(cliArgs("done", { id: "--workspace" }, root, cwd), [
     "due",
     "--",

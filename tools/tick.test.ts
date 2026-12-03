@@ -83,7 +83,7 @@ test("concurrent ticks record only accepted wakes and leave failures retryable",
     "second",
     "second",
   ]);
-  assert.equal(requests[0].items[0].id, "routine:check");
+  assert.deepEqual(Object.keys(requests[0]), ["persona"]);
   const state = JSON.parse(await readFile(join(workspace, ".state/due.json"), "utf8"));
   const at = Date.parse("2026-12-03T12:00Z");
   assert.deepEqual(Object.values(state), [

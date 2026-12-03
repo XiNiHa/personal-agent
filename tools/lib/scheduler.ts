@@ -53,7 +53,9 @@ function localInstant(date: string, time: string, timezone: string) {
     .epochMilliseconds;
 }
 
-export function list(schedule: Schedule, now: number, state: State): Item[] {
+// The scheduler asks what to wake a persona for: work already handed over is left alone for a
+// while. A woken persona asks what it still owes: that work included, exhausted work excluded.
+export function list(schedule: Schedule, now: number, state: State, owed = false): Item[] {
   const today = Temporal.Instant.fromEpochMilliseconds(now)
     .toZonedDateTimeISO(schedule.timezone)
     .toPlainDate();
@@ -62,8 +64,10 @@ export function list(schedule: Schedule, now: number, state: State): Item[] {
     const history = state[key(persona, id)];
     if (history?.completed?.occurrence === occurrence) return;
     const attempt = history?.attempt;
-    if (attempt && now - attempt.at < retryDelay) return;
-    const failed = attempt?.occurrence === occurrence && attempt.count >= maxAttempts;
+    const inFlight = attempt !== undefined && now - attempt.at < retryDelay;
+    if (inFlight && !owed) return;
+    const failed = !inFlight && attempt?.occurrence === occurrence && attempt.count >= maxAttempts;
+    if (failed && owed) return;
     items.push({
       persona,
       id,

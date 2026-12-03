@@ -108,8 +108,7 @@ async function collect(root: string, dry: boolean | undefined, override?: number
   for (const { name: persona } of schedule.personas) {
     const items = due.filter((item) => item.persona === persona);
     if (!items.length) continue;
-    const body = JSON.stringify({ persona, items });
-    if (dry) console.log(body);
+    if (dry) console.log(JSON.stringify({ persona, items }));
     if (!hooks) continue;
     const url = Object.hasOwn(hooks, persona) ? hooks[persona] : undefined;
     if (!url) {
@@ -123,7 +122,9 @@ async function collect(root: string, dry: boolean | undefined, override?: number
       const response = await fetch(url, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body,
+        // The wake carries no work: the address is its only secret, so the persona asks trusted
+        // code for what it owes instead of believing the request.
+        body: JSON.stringify({ persona }),
         redirect: "manual",
         signal: AbortSignal.timeout(30000),
       });
