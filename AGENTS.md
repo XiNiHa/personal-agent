@@ -16,7 +16,7 @@ Node runs the TypeScript sources directly, with no build step. That limits the s
 
 ## Trust boundary
 
-Pi and its extensions run in the outer sandbox with the host connection, agent credentials and writable workspace Git metadata. Model shell and file tools run in a nested sandbox with a private process namespace, no network, hidden credentials and read-only Git metadata and scheduler state. The gate audits tool calls and requests owner approval for operations outside its allowlist. Only the outer sandbox mounts the vault socket. Its trusted tool asks the owner for a one-time authenticator code for each read or write and returns a requested value to the model.
+Pi and its extensions run in the outer sandbox with the host connection, agent credentials and writable workspace Git metadata. Model shell and file tools run in a nested sandbox with a private process namespace, no network, hidden credentials and read-only Git metadata and scheduler state. The gate audits tool calls. A call that its rules do not settle goes to a judge model, which assesses the call against workspace rules and the conversation. The judge can allow the call, send it to the owner or block it as critical. Host tools outside the allowlist act outside the sandbox and always go to the owner. Only the outer sandbox mounts the vault socket. Its trusted tool asks the owner for a one-time authenticator code for each read or write and returns a requested value to the model.
 
 Code on the host, such as the scheduler tick, never runs Git with the workspace's own configuration, because the outer sandbox can write it. The tick pushes the workspace's commits through a bare mirror that no sandbox mounts.
 

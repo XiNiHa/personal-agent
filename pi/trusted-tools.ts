@@ -1,5 +1,10 @@
-import type { ExtensionAPI, ToolDefinition } from "@earendil-works/pi-coding-agent";
-import { readFile } from "node:fs/promises";
+import type {
+  ExtensionAPI,
+  ExtensionContext,
+  ToolDefinition,
+} from "@earendil-works/pi-coding-agent";
+import { constants } from "node:fs";
+import { open, readFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 import * as v from "valibot";
 import { parse } from "../tools/lib/parse.ts";
@@ -43,7 +48,7 @@ export function cliArgs(
   const persona = basename(cwd);
   if (join(root, "personas", persona) !== cwd || persona === "shared")
     throw new Error("Start a persona session first.");
-  if (name === "due") return ["due", "list", "--owed", "--persona", persona];
+  if (name === "due") return ["due", "list", "--owed", "--json", "--persona", persona];
   if (name === "done") return ["due", "--", "done", persona, str("id")];
   return [
     "notify",
@@ -55,11 +60,47 @@ export function cliArgs(
     persona,
   ];
 }
+const dueItems = v.array(
+  v.object({
+    persona: v.string(),
+    status: v.picklist(["due", "failed"]),
+    id: v.string(),
+    text: v.optional(v.string()),
+  }),
+);
+
+async function routineBody(name: string) {
+  if (!name || basename(name) !== name) return "";
+  const { O_NOFOLLOW, O_NONBLOCK, O_DIRECTORY } = constants;
+  const dir = await open("routines", O_NOFOLLOW | O_DIRECTORY);
+  try {
+    const file = await open(
+      join("/proc/self/fd", String(dir.fd), name + ".md"),
+      O_NOFOLLOW | O_NONBLOCK,
+    );
+    try {
+      if (!(await file.stat()).isFile()) return "";
+      const buffer = Buffer.alloc(4096);
+      const { bytesRead } = await file.read(buffer);
+      return (
+        /^---\r?\n[\s\S]*?^---[ \t]*\r?\n([\s\S]*)/m.exec(
+          buffer.toString("utf8", 0, bytesRead),
+        )?.[1] ?? ""
+      );
+    } finally {
+      await file.close();
+    }
+  } finally {
+    await dir.close();
+  }
+}
+
 export function trustedTools(
   pi: ExtensionAPI,
   dir: string,
   root: string | undefined,
   socketPath?: string,
+  beginDue?: (ctx: ExtensionContext) => ((text: string) => void) | undefined,
 ) {
   pi.registerTool({
     name: "vault",
@@ -144,7 +185,8 @@ export function trustedTools(
       label: name,
       description,
       parameters,
-      async execute(_id, args, signal) {
+      async execute(_id, args, signal, _update, ctx) {
+        const save = name === "due" ? beginDue?.(ctx) : undefined;
         const cwd = process.cwd();
         const [script, ...argv] = cliArgs(name, args, root, cwd);
         const result = await pi.exec(
@@ -155,8 +197,27 @@ export function trustedTools(
         // Only the first line: the rest can quote files that another persona writes.
         if (result.code !== 0)
           throw new Error(result.stderr.trim().split("\n")[0].slice(0, 200) || name + " failed");
-        const empty = name === "due" ? "Nothing is due." : "Done.";
-        return { content: [{ type: "text", text: result.stdout.trim() || empty }], details: {} };
+        let text = result.stdout.trim() || "Done.";
+        if (name === "due") {
+          const items = parse(dueItems, JSON.parse(result.stdout), "due items");
+          text =
+            items
+              .map((item) =>
+                [item.persona, item.status, item.id, item.text].filter(Boolean).join(" "),
+              )
+              .join("\n") || "Nothing is due.";
+          if (save) {
+            let context = text.slice(0, 2000);
+            for (const item of items) {
+              if (context.length >= 2000) break;
+              if (!item.id.startsWith("routine:")) continue;
+              const body = await routineBody(item.id.slice(8)).catch(() => "");
+              if (body) context += ("\n" + item.id + "\n" + body).slice(0, 2000 - context.length);
+            }
+            save(context);
+          }
+        }
+        return { content: [{ type: "text", text }], details: {} };
       },
     });
   }

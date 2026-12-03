@@ -11,7 +11,8 @@ import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import * as v from "valibot";
 import { parse } from "../tools/lib/parse.ts";
-import { browserSession, browserTool, modelJudge, type Judge, type Rule } from "./browser-gate.ts";
+import { browserSession, browserTool } from "./browser-gate.ts";
+import { judgeSession, modelJudge, type Judge, type Rule } from "./judge.ts";
 import calendar from "./google-calendar.ts";
 import { sandboxTools } from "./sandbox-tools.ts";
 import { trustedTools } from "./trusted-tools.ts";
@@ -66,8 +67,12 @@ export function decide(name: string, args: Record<string, unknown>, peers: strin
       return ["allow", "Configured peer"] as const;
     if (tool === "delegate_task" && v.is(inherited, args))
       return ["allow", "Inherited delegation"] as const;
+    return ["ask", "Owner approval required"] as const;
   }
-  return ["ask", "Owner approval required"] as const;
+  // A tool the gate knows nothing about may run code or call other tools. Only web requests and
+  // MCP tools, whose calls show what they do, are left for the judge.
+  if (name !== "fetch" && name !== "search" && !name.startsWith("mcp__"))
+    return ["ask", "Owner approval required"] as const;
 }
 async function readPeers() {
   const config = process.env.XDG_CONFIG_HOME || join(homedir(), ".config");
@@ -100,6 +105,24 @@ function harnessVersion() {
     },
   );
   return parse(commit, output.trim(), "harness commit");
+}
+
+function turnBreaker() {
+  // Thresholds from Codex ext/guardian-reviewer/src/circuit_breaker.rs.
+  const recent: boolean[] = [];
+  let consecutive = 0;
+  return {
+    stopped: false,
+    record(review: NonNullable<Rule[4]>, allowed: boolean) {
+      const denied = review === "deny" && !allowed;
+      recent.push(denied);
+      if (recent.length > 50) recent.shift();
+      if (denied) consecutive++;
+      else if (allowed && review !== "failed") consecutive = 0;
+      this.stopped = consecutive >= 3 || recent.filter(Boolean).length >= 10;
+      return this.stopped;
+    },
+  };
 }
 
 export default function gate(pi: ExtensionAPI, judge?: Judge, readVersion = harnessVersion) {
@@ -141,14 +164,26 @@ export default function gate(pi: ExtensionAPI, judge?: Judge, readVersion = harn
   const cwd = process.cwd();
   const profile =
     root && dirname(cwd) === join(root, "personas") ? "agent-" + basename(cwd) : undefined;
-  const startBrowser = () => browserSession(judge ?? modelJudge(root), profile);
-  let browser = startBrowser();
+  const startSession = () => {
+    const approver = judgeSession(
+      judge ?? modelJudge(root),
+      root,
+      profile ? basename(cwd) : undefined,
+    );
+    return { approver, browser: browserSession(approver, profile) };
+  };
+  let session = startSession();
+  let breaker = turnBreaker();
+  pi.on("agent_start", (_event, ctx) => {
+    breaker = turnBreaker();
+    session.approver.start(ctx);
+  });
   pi.on("tool_result", (event) => {
     const tool = browserTool(event.toolName);
-    if (tool) browser.observe(event, tool);
+    if (tool) session.browser.observe(event, tool);
   });
   sandboxTools(pi, import.meta.dirname);
-  trustedTools(pi, import.meta.dirname, root);
+  trustedTools(pi, import.meta.dirname, root, undefined, (ctx) => session.approver.beginDue(ctx));
   calendar(pi);
   pi.on("session_start", (_event, ctx) => {
     sessionCtx = ctx;
@@ -156,7 +191,7 @@ export default function gate(pi: ExtensionAPI, judge?: Judge, readVersion = harn
     settled = false;
     clearInterval(timer);
     timer = setInterval(endWhenIdle, 10_000).unref();
-    browser = startBrowser();
+    session = startSession();
     pi.setActiveTools(pi.getActiveTools().filter((name) => !concealed.includes(name)));
   });
   pi.on("tool_call", async (event, ctx) => {
@@ -164,7 +199,10 @@ export default function gate(pi: ExtensionAPI, judge?: Judge, readVersion = harn
       rule = "Invalid tool request",
       argsHash = "";
     let auditRule: string | undefined;
-    const session = browser;
+    const current = session;
+    const turn = breaker;
+    let reviewed: Rule[4], rationale: string | undefined;
+    const stopped = "This turn was stopped because too many calls were held.";
     try {
       const stale = checkVersion();
       const json = JSON.stringify(event.input);
@@ -172,25 +210,46 @@ export default function gate(pi: ExtensionAPI, judge?: Judge, readVersion = harn
       const args = parse(v.record(v.string(), v.unknown()), event.input, "arguments");
       const name = event.toolName;
       const tool = browserTool(name);
-      const [action, reason, description, detail]: Rule = stale
-        ? ["block", initial === undefined ? unreadable : restart]
-        : tool
-          ? await session.decide(tool, args, ctx)
-          : decide(
-              name,
-              args,
-              hostPrefix.test(name) && name.replace(hostPrefix, "") === "t3_thread_send"
-                ? await readPeers()
-                : [],
-            );
-      rule = reason;
-      if (tool) auditRule = reason;
+      const table: Rule | undefined = turn.stopped
+        ? ["block", stopped]
+        : stale
+          ? ["block", initial === undefined ? unreadable : restart]
+          : tool
+            ? await current.browser.decide(tool, args, ctx)
+            : decide(
+                name,
+                args,
+                hostPrefix.test(name) && name.replace(hostPrefix, "") === "t3_thread_send"
+                  ? await readPeers()
+                  : [],
+              );
+      const [action, reason, description, detail, review] =
+        table ??
+        (await current.approver.decide(
+          {
+            tool: name,
+            description:
+              pi
+                .getAllTools()
+                .find((registered) => registered.name === name)
+                ?.description.slice(0, 400) ?? null,
+            arguments: args,
+          },
+          ctx,
+        ));
+      reviewed = review;
+      rationale = detail;
+      rule =
+        review === "deny" && action === "block"
+          ? "This call was rejected as too dangerous to offer for approval."
+          : reason;
+      if (tool || !table) auditRule = reason;
       if (action === "allow") decision = "allowed";
       if (action === "ask" && !ctx.hasUI)
         rule = "This call needs the owner's approval, and the owner is not present.";
       if (action === "ask" && ctx.hasUI) {
         const summary = (
-          (detail ?? (tool ? reason : "")) +
+          (detail ? reason + "\n" + detail : auditRule ? reason : "") +
           "\n" +
           (description ?? JSON.stringify(args, null, 2))
         )
@@ -206,13 +265,17 @@ export default function gate(pi: ExtensionAPI, judge?: Judge, readVersion = harn
     } catch {
       rule = "Gate failed. Ask the owner to check the gate configuration.";
     }
-    if (session !== browser && browserTool(event.toolName)) {
+    if (current !== session && auditRule) {
       decision = "blocked";
-      rule = "Browser session replaced. Retry in the current session.";
+      rule = "Session replaced. Retry in the current session.";
     }
     if (changed || (decision !== "blocked" && checkVersion())) {
       decision = "blocked";
       rule = initial === undefined ? unreadable : restart;
+    }
+    if (turn !== breaker || turn.stopped) {
+      decision = "blocked";
+      rule = turn.stopped ? stopped : "Review belongs to a previous turn.";
     }
     try {
       const entry = {
@@ -226,6 +289,20 @@ export default function gate(pi: ExtensionAPI, judge?: Judge, readVersion = harn
     } catch {
       return { block: true, reason: "Ask the owner to restore the gate audit log." };
     }
-    if (decision === "blocked") return { block: true, reason: rule };
+    if (reviewed && turn === breaker && current === session && !changed && !turn.stopped) {
+      if (turn.record(reviewed, decision !== "blocked")) {
+        ctx.abort();
+        rule += " " + stopped;
+      }
+    }
+    if (decision === "blocked") {
+      if (reviewed === "deny") rule += "\nReason: " + rationale;
+      if (reviewed === "failed")
+        rule += "\nThe review failed. This is not a finding that the call is unsafe.";
+      if (reviewed === "deny" || reviewed === "failed")
+        rule +=
+          "\nDo not bypass this through a workaround or indirect execution. Continue with a safer alternative and complete unaffected work. Report what remains blocked and why.";
+      return { block: true, reason: rule };
+    }
   });
 }

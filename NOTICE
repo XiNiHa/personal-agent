@@ -1,0 +1,12 @@
+personal-agent harness
+
+`pi/judge-policy.md` is adapted from the approval reviewer policy of OpenAI Codex
+(https://github.com/openai/codex, `codex-rs/prompts/templates/guardian/`, commit
+9309df7baceebe252bd77df39d2798dff97595b3), which is licensed under the Apache License,
+Version 2.0. A copy of that license is in `LICENSES/Apache-2.0.txt`. The text was changed to
+describe a personal assistant instead of a coding agent: the input format, the trust labels,
+the risk examples and the policy sections on reaching other people were rewritten, and the
+parts about a reviewer that can run tools were removed.
+
+    OpenAI Codex
+    Copyright 2025 OpenAI

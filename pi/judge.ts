@@ -1,0 +1,148 @@
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { readFileSync } from "node:fs";
+import * as v from "valibot";
+import { parse } from "../tools/lib/parse.ts";
+import { workspaceConfig } from "../tools/lib/workspace.ts";
+import { judgeInput, wakeId } from "./judge-input.ts";
+
+// See NOTICE for the policy's attribution.
+const policy = parse(
+  v.string(),
+  readFileSync(new URL("./judge-policy.md", import.meta.url), "utf8"),
+  "judge policy",
+);
+
+export type Judge = (
+  description: string,
+  ctx: ExtensionContext,
+  signal: AbortSignal,
+) => Promise<string>;
+export function modelJudge(root?: string): Judge {
+  return async (description, ctx, signal) => {
+    const name = root && (await workspaceConfig(root)).gate?.model;
+    const split = name?.indexOf("/") ?? -1;
+    const model = name
+      ? ctx.modelRegistry.find(name.slice(0, split), name.slice(split + 1))
+      : ctx.model;
+    if (!model) throw new Error("Judge unavailable");
+    const response = await ctx.modelRegistry.complete(
+      model,
+      {
+        systemPrompt: policy,
+        messages: [{ role: "user", content: description, timestamp: Date.now() }],
+      },
+      { signal },
+    );
+    if (response.stopReason !== "stop") throw new Error("Incomplete verdict");
+    const parts = response.content.filter((part) => part.type !== "thinking");
+    return parse(
+      v.strictTuple([v.object({ type: v.literal("text"), text: v.string() })]),
+      parts,
+      "judge response",
+    )[0].text;
+  };
+}
+
+export type Rule = readonly [
+  action: "allow" | "ask" | "block",
+  rule: string,
+  description?: string,
+  detail?: string,
+  review?: "allow" | "deny" | "failed",
+];
+
+const verdict = v.strictObject({
+  outcome: v.picklist(["allow", "deny"]),
+  risk_level: v.optional(v.picklist(["low", "medium", "high", "critical"])),
+  user_authorization: v.optional(v.picklist(["unknown", "low", "medium", "high"])),
+  rationale: v.optional(v.string()),
+});
+const attempts = 3;
+const reviewMs = 90_000;
+
+async function review(judge: Judge, input: string, ctx: ExtensionContext, deadline: number) {
+  for (let i = 0; i < attempts; i++) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
+    const controller = new AbortController();
+    let timer;
+    try {
+      const timeout = new Promise<never>((_, reject) => {
+        timer = setTimeout(
+          () => {
+            controller.abort();
+            reject(new Error("Judge timeout"));
+          },
+          Math.min(reviewMs / attempts, remaining),
+        );
+      });
+      const text = (await Promise.race([timeout, judge(input, ctx, controller.signal)])).trim();
+      const fenced = /^```(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n```$/i.exec(text);
+      const answer = parse(verdict, JSON.parse(fenced?.[1] ?? text), "judge verdict");
+      const risk = answer.risk_level ?? (answer.outcome === "allow" ? "low" : "high");
+      const reason = answer.rationale
+        ?.replace(/[\p{C}\p{Zl}\p{Zp}]/gu, "")
+        .trim()
+        .slice(0, 300);
+      if (answer.outcome === "deny" && !reason) throw new Error("Incomplete verdict");
+      if (risk === "critical" && answer.outcome === "allow") throw new Error("Conflicting verdict");
+      if (Date.now() < deadline) return { outcome: answer.outcome, risk, reason };
+    } catch {
+      // Retry malformed answers and transport failures within the same deadline.
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+}
+
+export function judgeSession(judge: Judge, root?: string, persona?: string) {
+  let due: { wake: string; text: string | null } | undefined;
+  let priorLeaf: string | undefined;
+  return {
+    start(ctx: ExtensionContext) {
+      priorLeaf = ctx.sessionManager.getBranch().at(-1)?.id;
+      due = undefined;
+    },
+    beginDue(ctx: ExtensionContext) {
+      const wake = wakeId(ctx.sessionManager.getBranch(), priorLeaf);
+      if (!wake || (due?.wake === wake && due.text !== null)) return;
+      if (due?.wake !== wake) due = { wake, text: null };
+      const current = due;
+      return (text: string) => {
+        current.text ??= text;
+      };
+    },
+    async decide(call: Record<string, unknown>, ctx: ExtensionContext): Promise<Rule> {
+      const deadline = Date.now() + reviewMs;
+      const description = JSON.stringify(call, null, 2);
+      let failure = "Tool judge failed review";
+      try {
+        const branch = ctx.sessionManager.getBranch();
+        const input = judgeInput(
+          branch,
+          due && due.wake === wakeId(branch, priorLeaf) ? due.text : null,
+          call,
+          root,
+          persona,
+        );
+        if (input === undefined) failure += " (input exceeds judge limit)";
+        else {
+          const answer = await review(judge, input, ctx, deadline);
+          if (answer?.outcome === "allow")
+            return ["allow", "Tool judge allowed", undefined, undefined, "allow"];
+          if (answer)
+            return [
+              answer.risk === "critical" ? "block" : "ask",
+              "Tool judge denied (" + answer.risk + ")",
+              description,
+              answer.reason,
+              "deny",
+            ];
+        }
+      } catch {
+        // Unreadable rules or session context require an owner decision.
+      }
+      return ["ask", failure, description, undefined, "failed"];
+    },
+  };
+}
