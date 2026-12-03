@@ -148,4 +148,8 @@ done
 if [ "$work" != /tmp ]; then
   args+=(--setenv PERSONAL_AGENT_WORKSPACE "$workspace" --setenv PERSONAL_AGENT_SESSION_ROOT "$workspace")
 fi
-exec bwrap "${args[@]}" --chdir "$work" -- "$harness/node_modules/.bin/pi" -e "$harness/pi/gate.ts" "${pi_args[@]}"
+# Without this prompt Pi would fall back to its own, written for a coding assistant.
+system_prompt="$(<"$harness/pi/system.md")" || fail "cannot read $harness/pi/system.md"
+[[ "$system_prompt" =~ [^[:space:]] ]] || fail "$harness/pi/system.md is empty"
+exec bwrap "${args[@]}" --chdir "$work" -- "$harness/node_modules/.bin/pi" \
+  --system-prompt "$system_prompt" -e "$harness/pi/gate.ts" "${pi_args[@]}"
