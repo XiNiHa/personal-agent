@@ -147,6 +147,77 @@ test("headless calls, declined cards, UI errors and audit failures block executi
   assert.match(log, /"argsHash":"[a-f0-9]{64}"/);
 });
 
+test("a changed or unreadable harness blocks every tool until shutdown at settlement", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "gate-version-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await mkdir(join(root, ".state"));
+  t.mock.method(process, "cwd", () => root);
+  t.mock.property(process, "env", { ...process.env, PERSONAL_AGENT_SESSION_ROOT: root });
+  const updated = "The harness was updated. Restart this session before using its tools.";
+  const unreadable = "The harness version cannot be read. Ask the owner to check the installation.";
+  let blocked = 0;
+  for (const scenario of ["updated", "approval", "unreadable later", "unreadable initially"]) {
+    const reason = scenario === "unreadable initially" ? unreadable : updated;
+    let current = scenario === "unreadable initially" ? "" : "first";
+    let shutdowns = 0;
+    let confirmations = 0;
+    const ctx = {
+      shutdown() {
+        shutdowns++;
+      },
+      hasUI: true,
+      ui: {
+        confirm() {
+          confirmations++;
+          current = "second";
+          return true;
+        },
+      },
+    };
+    const handlers = new Map<string, (event: unknown, ctx: unknown) => unknown>();
+    gate(
+      {
+        registerTool() {},
+        on(event: string, handler: (event: unknown, ctx: unknown) => unknown) {
+          handlers.set(event, handler);
+        },
+      } as unknown as ExtensionAPI,
+      undefined,
+      () => {
+        if (!current) throw new Error("Cannot read HEAD");
+        return current;
+      },
+    );
+    const settle = () => handlers.get("agent_settled")!({}, ctx);
+    const call = (toolName: string) => handlers.get("tool_call")!({ toolName, input: {} }, ctx);
+    if (current) {
+      assert.equal(await call("read"), undefined);
+      await settle();
+      assert.equal(shutdowns, 0);
+    }
+    current = scenario === "updated" ? "second" : scenario === "unreadable later" ? "" : "first";
+    if (scenario === "approval") {
+      assert.deepEqual(await call("unknown"), { block: true, reason });
+      blocked++;
+    }
+    for (const tool of ["read", "mcp__t3-code__preview_status", "bash"]) {
+      assert.deepEqual(await call(tool), { block: true, reason });
+      blocked++;
+      current = "first";
+    }
+    assert.equal(confirmations, scenario === "approval" ? 1 : 0);
+    assert.equal(shutdowns, 0);
+    await settle();
+    await settle();
+    assert.equal(shutdowns, 1);
+  }
+  const log = await readFile(join(root, ".state/gate.log"), "utf8");
+  const logged = (reason: string) =>
+    log.split(`"decision":"blocked","rule":"${reason}"`).length - 1;
+  assert.equal(logged(updated) + logged(unreadable), blocked);
+  assert.equal(logged(unreadable), 3);
+});
+
 test("browser session approval, routing, snapshot context and private audit", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "gate-"));
   t.after(() => rm(root, { recursive: true, force: true }));

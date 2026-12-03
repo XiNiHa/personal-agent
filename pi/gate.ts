@@ -1,6 +1,8 @@
 import { getAgentDir, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { execFileSync } from "node:child_process";
+import { appendFileSync } from "node:fs";
 import { createHash } from "node:crypto";
-import { appendFile, readFile } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import * as v from "valibot";
@@ -73,7 +75,43 @@ async function readPeers() {
   }
 }
 
-export default function gate(pi: ExtensionAPI, judge?: Judge) {
+const restart = "The harness was updated. Restart this session before using its tools.";
+const unreadable = "The harness version cannot be read. Ask the owner to check the installation.";
+const commit = v.pipe(v.string(), v.regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/));
+
+function harnessVersion() {
+  const output = execFileSync(
+    "/usr/bin/git",
+    ["--git-dir=.git", "rev-parse", "--verify", "HEAD^{commit}"],
+    {
+      cwd: dirname(import.meta.dirname),
+      env: {},
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+      timeout: 2000,
+    },
+  );
+  return parse(commit, output.trim(), "harness commit");
+}
+
+export default function gate(pi: ExtensionAPI, judge?: Judge, readVersion = harnessVersion) {
+  const version = () => {
+    try {
+      return readVersion();
+    } catch {
+      return undefined;
+    }
+  };
+  const initial = version();
+  let changed = initial === undefined;
+  const checkVersion = () => (changed ||= version() !== initial);
+  let shutdownRequested = false;
+  pi.on("agent_settled", (_event, ctx) => {
+    if (checkVersion() && !shutdownRequested) {
+      shutdownRequested = true;
+      ctx.shutdown();
+    }
+  });
   const root = process.env.PERSONAL_AGENT_SESSION_ROOT || undefined;
   const log = join(root ? join(root, ".state") : getAgentDir(), "gate.log");
   const cwd = process.cwd();
@@ -99,20 +137,23 @@ export default function gate(pi: ExtensionAPI, judge?: Judge) {
     let auditRule: string | undefined;
     const session = browser;
     try {
+      const stale = checkVersion();
       const json = JSON.stringify(event.input);
       argsHash = createHash("sha256").update(json).digest("hex");
       const args = parse(v.record(v.string(), v.unknown()), event.input, "arguments");
       const name = event.toolName;
       const tool = browserTool(name);
-      const [action, reason, description, detail]: Rule = tool
-        ? await session.decide(tool, args, ctx)
-        : decide(
-            name,
-            args,
-            hostPrefix.test(name) && name.replace(hostPrefix, "") === "t3_thread_send"
-              ? await readPeers()
-              : [],
-          );
+      const [action, reason, description, detail]: Rule = stale
+        ? ["block", initial === undefined ? unreadable : restart]
+        : tool
+          ? await session.decide(tool, args, ctx)
+          : decide(
+              name,
+              args,
+              hostPrefix.test(name) && name.replace(hostPrefix, "") === "t3_thread_send"
+                ? await readPeers()
+                : [],
+            );
       rule = reason;
       if (tool) auditRule = reason;
       if (action === "allow") decision = "allowed";
@@ -140,6 +181,10 @@ export default function gate(pi: ExtensionAPI, judge?: Judge) {
       decision = "blocked";
       rule = "Browser session replaced. Retry in the current session.";
     }
+    if (changed || (decision !== "blocked" && checkVersion())) {
+      decision = "blocked";
+      rule = initial === undefined ? unreadable : restart;
+    }
     try {
       const entry = {
         at: new Date().toISOString(),
@@ -148,7 +193,7 @@ export default function gate(pi: ExtensionAPI, judge?: Judge) {
         rule: auditRule && auditRule !== rule ? auditRule + ": " + rule : rule,
         argsHash,
       };
-      await appendFile(log, JSON.stringify(entry) + "\n", { mode: 0o600 });
+      appendFileSync(log, JSON.stringify(entry) + "\n", { mode: 0o600 });
     } catch {
       return { block: true, reason: "Ask the owner to restore the gate audit log." };
     }

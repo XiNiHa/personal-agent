@@ -55,6 +55,9 @@ fi
 
 [ -x "$harness/node_modules/.bin/pi" ] || fail "no Pi under $harness"
 node="$(node -p process.execPath)"
+# The gate compares the harness's commit on every tool call. As a submodule the harness keeps
+# its git directory inside the workspace's, which a session outside the workspace does not see.
+harness_git="$(git -C "$harness" rev-parse --absolute-git-dir 2>/dev/null || true)"
 mkdir -p "$agent_dir"
 cwd="$(pwd -P)"
 [ "$cwd" -ef . ] || fail "the working directory has a name this script cannot handle"
@@ -116,6 +119,7 @@ args+=(
   --ro-bind "$harness" "$harness"
 )
 [[ "$node" == /usr/* ]] || args+=(--ro-bind "$node" "$node")
+[ -z "$harness_git" ] || args+=(--ro-bind "$harness_git" "$harness_git")
 
 # Extensions named on the command line run inside the Pi process. Pi trims and expands what it
 # is given, so it gets the resolved path of the very file that is checked and mounted here.
