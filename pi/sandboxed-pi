@@ -1,0 +1,113 @@
+#!/bin/bash
+# Runs Pi inside a bubblewrap sandbox. The agent sees its workspace, this harness, and the few
+# files Pi and the host application need; the rest of the machine does not exist for it. The
+# network stays open, so the sandbox confines files and processes, not connections.
+#
+# No session can create a name in a directory where programs outside the sandbox look for
+# configuration: the workspace root, shared/ and a persona's own directory stay read-only, and
+# so does the git repository. A session writes inside what already exists in shared/ and in the
+# persona's directory, and in .state/.
+set -euo pipefail
+
+fail() {
+  echo "sandboxed-pi: $*" >&2
+  exit 1
+}
+
+command -v bwrap >/dev/null || fail "bubblewrap (bwrap) is not installed"
+
+home="$HOME"
+config="${XDG_CONFIG_HOME:-$home/.config}/personal-agent"
+harness="$(readlink -f "$(dirname "${BASH_SOURCE[0]}")/..")"
+[ -x "$harness/node_modules/.bin/pi" ] || fail "no Pi under $harness"
+node="$(node -p process.execPath)"
+
+# The workspace is the repository that holds this harness as a submodule. It is never looked up
+# from the working directory, where an agent could have prepared something that resembles one.
+workspace="$(readlink -m "${PERSONAL_AGENT_WORKSPACE:-$harness/..}")"
+agent_dir="$(readlink -m "${PI_CODING_AGENT_DIR:-$home/.pi/agent}")"
+[[ "$agent_dir" != "$workspace"/* ]] || fail "the agent directory must lie outside the workspace"
+mkdir -p "$agent_dir"
+cwd="$(pwd -P)"
+[ "$cwd" -ef . ] || fail "the working directory has a name this script cannot handle"
+
+args=(
+  # A separate process namespace hides the host's processes, their arguments and environments.
+  --die-with-parent --unshare-pid --unshare-ipc --unshare-uts
+  --proc /proc --dev /dev --tmpfs /tmp --tmpfs /run
+  --ro-bind /usr /usr --ro-bind /etc /etc
+  --ro-bind-try /run/systemd/resolve /run/systemd/resolve
+  # The home directory starts empty; only what follows is put back.
+  --tmpfs "$home"
+)
+for dir in /bin /sbin /lib /lib32 /lib64; do
+  if [ -L "$dir" ]; then
+    args+=(--symlink "$(readlink "$dir")" "$dir")
+  elif [ -d "$dir" ]; then
+    args+=(--ro-bind "$dir" "$dir")
+  fi
+done
+
+# A session belongs to the workspace only when it starts at its root or in a persona's
+# directory. Started anywhere else, it gets an empty directory: the place could be the whole
+# home, or a directory an agent has filled.
+work=/tmp
+persona="${cwd#"$workspace"/personas/}"
+if [ -f "$workspace/agent.yaml" ] &&
+  { [ "$cwd" = "$workspace" ] || [[ "$cwd" == "$workspace"/personas/?* && "$persona" != */* ]]; }; then
+  work="$cwd"
+  mkdir -p "$workspace/.state"
+  args+=(--ro-bind "$workspace" "$workspace" --bind "$workspace/.state" "$workspace/.state")
+  writable=("$workspace/shared")
+  [ "$cwd" = "$workspace" ] || writable+=("$cwd")
+  # Each existing entry is mounted by itself. The directory that holds them stays read-only, so
+  # no entry can be replaced and no new name can appear beside them.
+  for dir in "${writable[@]}"; do
+    for entry in "$dir"/*; do
+      if [ ! -L "$entry" ] && { [ -f "$entry" ] || [ -d "$entry" ]; }; then
+        args+=(--bind "$entry" "$entry")
+      fi
+    done
+  done
+fi
+
+args+=(
+  --bind "$agent_dir" "$agent_dir"
+  --ro-bind-try "$config/agent.key" "$config/agent.key"
+  --ro-bind-try "$config/peers.json" "$config/peers.json"
+  # How the host application hands the agent files and typed secrets.
+  --ro-bind-try "$home/.t3/userdata/attachments" "$home/.t3/userdata/attachments"
+  --ro-bind-try "$home/.t3/userdata/secrets/files" "$home/.t3/userdata/secrets/files"
+  --ro-bind "$harness" "$harness"
+)
+[[ "$node" == /usr/* ]] || args+=(--ro-bind "$node" "$node")
+
+# Extensions named on the command line run inside the Pi process. Pi trims and expands what it
+# is given, so it gets the resolved path of the very file that is checked and mounted here.
+pi_args=()
+previous=""
+for arg in "$@"; do
+  if [[ "$previous" == -e || "$previous" == --extension ]]; then
+    path="$(readlink -f "$arg" || true)"
+    [[ "$arg" == /* && -f "$path" && "$path" =~ [A-Za-z0-9]$ ]] ||
+      fail "extension '$arg' must be the absolute path of a file"
+    [[ "$path" == "$harness"/* || "$path" != "$workspace"/* ]] ||
+      fail "extension $path lies in the workspace, where agents write"
+    args+=(--ro-bind "$path" "$path")
+    arg="$path"
+  fi
+  pi_args+=("$arg")
+  previous="$arg"
+  [ "$arg" != -- ] || break
+done
+pi_args+=("${@:${#pi_args[@]}+1}")
+
+# The host application's environment can hold credentials; only named variables pass.
+args+=(--clearenv --setenv PATH "$(dirname "$node"):/usr/local/bin:/usr/bin")
+for name in HOME USER LOGNAME LANG LC_ALL LC_CTYPE TZ TERM XDG_CONFIG_HOME \
+  PI_CODING_AGENT_DIR T3_MCP_URL T3_MCP_BEARER_TOKEN T3_PI_RUNTIME_MODE \
+  T3_PI_MCP_EXTENSION_PATH T3CODE_THREAD_ID PERSONAL_AGENT_WORKSPACE PERSONAL_AGENT_CURL; do
+  [ -n "${!name+set}" ] && args+=(--setenv "$name" "${!name}")
+done
+
+exec bwrap "${args[@]}" --chdir "$work" -- "$harness/node_modules/.bin/pi" "${pi_args[@]}"
