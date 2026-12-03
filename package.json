@@ -14,11 +14,15 @@
   },
   "dependencies": {
     "@earendil-works/pi-coding-agent": "1.7.0",
+    "@mozilla/readability": "0.6.0",
+    "linkedom": "0.18.15",
+    "turndown": "7.2.5",
     "valibot": "1.5.0",
     "zx": "8.8.5"
   },
   "devDependencies": {
     "@types/node": "26.6.11",
+    "@types/turndown": "5.0.6",
     "husky": "9.1.7",
     "lint-staged": "17.6.3",
     "oxfmt": "0.81.0",
