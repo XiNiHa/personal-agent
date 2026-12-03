@@ -18,6 +18,8 @@ Node runs the TypeScript sources directly, with no build step. That limits the s
 
 Pi and its extensions run in the outer sandbox with the host connection, agent credentials and writable workspace Git metadata. Model shell and file tools run in a nested sandbox with a private process namespace, no network, hidden credentials and read-only Git metadata and scheduler state. The gate audits tool calls and requests owner approval for operations outside its allowlist. Only the outer sandbox mounts the vault socket. Its trusted tool asks the owner for a one-time authenticator code for each read or write and returns a requested value to the model.
 
+Code on the host, such as the scheduler tick, never runs Git with the workspace's own configuration, because the outer sandbox can write it. The tick pushes the workspace's commits through a bare mirror that no sandbox mounts.
+
 The sandbox mounts this repository read-only, so the launcher and the gate run from the checkout. The vault is installed as a root-owned copy under its own system account and runs under `/usr/bin/node`; write it with Node built-ins only, since the Valibot rule above does not apply there.
 
 A change to the launcher, gate or vault gets a review from a different model than its author before the owner uses it.

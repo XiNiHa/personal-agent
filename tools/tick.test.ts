@@ -59,6 +59,7 @@ test("concurrent ticks record only accepted wakes and leave failures retryable",
     env: {
       ...process.env,
       PERSONAL_AGENT_T3: cliPath,
+      XDG_STATE_HOME: workspace,
       XDG_CONFIG_HOME: workspace,
       PERSONAL_AGENT_WORKSPACE: workspace,
     },
@@ -146,7 +147,12 @@ echo '${JSON.stringify([thread])}'
       ["--import", mock, join(import.meta.dirname, "tick.ts"), "--workspace", workspace, ...args],
       {
         cwd: workspace,
-        env: { ...process.env, PERSONAL_AGENT_T3: cli, XDG_CONFIG_HOME: workspace },
+        env: {
+          ...process.env,
+          PERSONAL_AGENT_T3: cli,
+          XDG_STATE_HOME: workspace,
+          XDG_CONFIG_HOME: workspace,
+        },
       },
     );
   assert.equal(JSON.parse((await tick("--dry-run")).stdout).link, thread.link);

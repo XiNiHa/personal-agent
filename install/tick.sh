@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Installs the systemd user timer that runs the scheduler tick every five minutes for the
-# workspace this harness belongs to. Run it as yourself, with no sudo; running it again
-# rewrites the units, for example after Node moved.
+# workspace this harness belongs to, and records where the tick pushes the workspace's commits.
+# Run it as yourself, with no sudo; running it again rewrites the units and the push address,
+# for example after Node moved or the workspace's origin changed.
 set -euo pipefail
 
 fail() {
@@ -22,12 +23,14 @@ units="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 service="$units/personal-agent-tick.service"
 
 # systemd reads %, $, quotes and backslashes in a unit file its own way.
-for path in "$harness" "$workspace" "$node" "$t3" "${XDG_CONFIG_HOME:-}"; do
+for path in "$harness" "$workspace" "$node" "$t3" "${XDG_CONFIG_HOME:-}" "${XDG_STATE_HOME:-}"; do
   [[ "$path" =~ ^[A-Za-z0-9_./@+\ -]*$ ]] || fail "unsupported characters in the path $path"
 done
 if [ -f "$service" ] && ! grep -qF -- "--workspace \"$workspace\"" "$service"; then
   fail "$service already runs the tick for another workspace; remove it first"
 fi
+
+"$node" "$harness/tools/lib/push.ts" "$workspace"
 
 mkdir -p "$units"
 {
@@ -39,6 +42,7 @@ mkdir -p "$units"
   echo "Environment=\"PATH=$(dirname "$node"):/usr/local/bin:/usr/bin\""
   echo "Environment=\"PERSONAL_AGENT_T3=$t3\""
   [ -z "${XDG_CONFIG_HOME:-}" ] || echo "Environment=\"XDG_CONFIG_HOME=$XDG_CONFIG_HOME\""
+  [ -z "${XDG_STATE_HOME:-}" ] || echo "Environment=\"XDG_STATE_HOME=$XDG_STATE_HOME\""
   echo "ExecStart=\"$node\" \"$harness/tools/tick.ts\" --workspace \"$workspace\""
 } > "$service"
 {

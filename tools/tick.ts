@@ -5,6 +5,7 @@ import { parseArgs, promisify } from "node:util";
 import * as v from "valibot";
 import { notify } from "./lib/notify.ts";
 import { parse } from "./lib/parse.ts";
+import { pushWorkspace } from "./lib/push.ts";
 import { list, recordAttempts } from "./lib/scheduler.ts";
 import {
   WatchStateFile,
@@ -77,6 +78,20 @@ async function collect(root: string, dry: boolean | undefined, override?: number
     process.exitCode = 1;
     problem("workspace", message(error));
     return finish();
+  }
+  if (!dry) {
+    let detail;
+    try {
+      if ((await pushWorkspace(root)) === "rejected")
+        detail = "Push rejected: the remote has commits the workspace does not have";
+    } catch {
+      detail = "Could not push the workspace's commits";
+    }
+    if (detail) {
+      console.error(detail);
+      process.exitCode = 1;
+      problem("push", detail);
+    }
   }
   for (const item of scheduled.filter(({ status }) => status === "failed")) {
     conditions.push({
