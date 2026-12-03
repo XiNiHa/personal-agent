@@ -1,0 +1,23 @@
+# personal-agent harness
+
+This repository is the public half of a personal-agent setup on T3 Code and Pi. The owner's data lives in a separate private workspace repository that includes this one as its `harness/` submodule.
+
+## Public by default
+
+Everything committed here gets published, history included. Write every file as generic: names, accounts, hostnames, and absolute paths arrive at runtime from the workspace's configuration.
+
+The pre-commit hook rejects a commit while any tracked file or path contains a line of `.personal-denylist`. That file stays local: one literal string per line, matched case-insensitively, with no blank lines.
+
+Code, docs, prompts, and commit messages are in English.
+
+## Stack
+
+Node runs the TypeScript sources directly, with no build step. That limits the syntax to what type stripping can erase, and imports name their `.ts` extension. Scripts shell out through zx. Run `pnpm typecheck` and `pnpm lint` after changing any `.ts` file.
+
+## Trust boundary
+
+`vault/` and the Pi gate extension are installed as root-owned copies and executed by `/usr/bin/node`, outside the reach of the agents they constrain. Write them with Node built-ins only. A change to either gets a review from a different model than its author before the owner installs it.
+
+## Commits
+
+Show the finished change and wait for the owner's approval; commit after it is given.

@@ -1,0 +1,4 @@
+{
+  "*": "oxfmt --no-error-on-unmatched-pattern",
+  "*.{ts,mts,js,mjs}": "oxlint --deny-warnings"
+}

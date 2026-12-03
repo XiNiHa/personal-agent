@@ -1,0 +1,27 @@
+{
+  "name": "@xiniha/personal-agent",
+  "version": "0.0.0",
+  "private": true,
+  "description": "A harness for running always-on personal agents on T3 Code with Pi",
+  "license": "AGPL-3.0-or-later",
+  "type": "module",
+  "scripts": {
+    "format": "oxfmt",
+    "lint": "oxlint --deny-warnings",
+    "typecheck": "tsc --noEmit",
+    "prepare": "husky"
+  },
+  "dependencies": {
+    "@earendil-works/pi-coding-agent": "1.7.0",
+    "zx": "8.8.5"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.11",
+    "husky": "9.1.7",
+    "lint-staged": "17.6.3",
+    "oxfmt": "0.81.0",
+    "oxlint": "1.96.0",
+    "typescript": "7.0.2"
+  },
+  "packageManager": "pnpm@12.15.0"
+}

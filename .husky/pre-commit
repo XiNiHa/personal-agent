@@ -1,0 +1,14 @@
+pnpm exec lint-staged
+
+if [ ! -f .personal-denylist ]; then
+  echo "pre-commit: .personal-denylist is missing; create it with one personal string per line (an empty file is valid)" >&2
+  exit 1
+fi
+
+if [ -s .personal-denylist ]; then
+  if git grep --cached --ignore-case --fixed-strings --files-with-matches -f .personal-denylist ||
+    git ls-files --cached | grep --ignore-case --fixed-strings --file=.personal-denylist; then
+    echo "pre-commit: the files above contain a string from .personal-denylist" >&2
+    exit 1
+  fi
+fi
