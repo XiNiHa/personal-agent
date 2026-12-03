@@ -52,8 +52,10 @@ const PersonaName = v.pipe(
 const Config = v.object({
   timezone: v.string(),
   personas: v.optional(v.nullable(v.record(PersonaName, v.unknown()))),
+  language: v.optional(v.string()),
   secrets: v.optional(v.object({ recipients: v.optional(v.array(v.string())) })),
 });
+type WorkspaceConfig = v.InferOutput<typeof Config>;
 const Frontmatter = v.pipe(
   v.object({
     schedule: v.optional(Time),
@@ -114,8 +116,12 @@ export async function workspaceConfig(root: string) {
   }
   return parse(Config, data, "agent.yaml");
 }
-export async function load(root: string, only?: string): Promise<Schedule> {
-  const config = await workspaceConfig(root);
+export async function load(
+  root: string,
+  only?: string,
+  config?: WorkspaceConfig,
+): Promise<Schedule> {
+  config ??= await workspaceConfig(root);
   const names = Object.keys(config.personas ?? {});
   if (only !== undefined && !names.includes(only)) throw new Error(`Unknown persona: ${only}`);
   const adjustments = parse(
@@ -174,7 +180,9 @@ export async function withStateLock(root: string, work: () => Promise<void>) {
   }
 }
 export async function writeState(root: string, state: State) {
-  const path = join(root, ".state/due.json");
+  await writeStateFile(join(root, ".state/due.json"), state);
+}
+export async function writeStateFile(path: string, state: object) {
   const temp = path + "." + randomUUID();
   const file = await open(temp, "wx", 0o600);
   try {

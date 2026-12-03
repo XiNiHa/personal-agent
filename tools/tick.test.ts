@@ -52,9 +52,16 @@ test("concurrent ticks record only accepted wakes and leave failures retryable",
     };
   `,
   );
+  const cliPath = join(workspace, "t3");
+  await writeFile(cliPath, "#!/bin/sh\necho '[]'\n", { mode: 0o700 });
   const options = {
     cwd: workspace,
-    env: { ...process.env, XDG_CONFIG_HOME: workspace, PERSONAL_AGENT_WORKSPACE: workspace },
+    env: {
+      ...process.env,
+      PERSONAL_AGENT_T3: cliPath,
+      XDG_CONFIG_HOME: workspace,
+      PERSONAL_AGENT_WORKSPACE: workspace,
+    },
   };
   const cli = (tool: string, args: string[]) =>
     promisify(execFile)(
@@ -82,4 +89,77 @@ test("concurrent ticks record only accepted wakes and leave failures retryable",
   assert.deepEqual(Object.values(state), [
     { attempt: { occurrence: `0:${at / 3600000}`, count: 1, at } },
   ]);
+});
+
+test("dry run, retry, deduplication and workspace failure through the tick CLI", async (t) => {
+  const workspace = await mkdtemp(join(tmpdir(), "watch-test-"));
+  t.after(() => rm(workspace, { recursive: true, force: true }));
+  const config = join(workspace, "personal-agent");
+  const secrets = join(workspace, "shared/secrets");
+  await mkdir(config);
+  await mkdir(secrets, { recursive: true });
+  const exec = promisify(execFile);
+  const key = join(config, "agent.key");
+  await exec("age-keygen", ["-pq=false", "-o", key]);
+  const { stdout: recipient } = await exec("age-keygen", ["-y", key]);
+  const source = join(workspace, "webhook");
+  await writeFile(source, "https://discord.com/api/webhooks/123/mock");
+  await exec("age", ["-r", recipient.trim(), "-o", join(secrets, "discord-webhook.age"), source]);
+  const agent = join(workspace, "agent.yaml");
+  await writeFile(agent, "timezone: UTC\nlanguage: ko\n");
+  const cli = join(workspace, "fake t3");
+  const thread = {
+    threadId: "thread",
+    latestRunId: "run",
+    title: "Review",
+    link: "https://example.org/thread",
+    status: "waiting",
+    settled: false,
+  };
+  await writeFile(
+    cli,
+    `#!/bin/sh
+if [ "$*" = "thread show ${thread.threadId} --messages 1 --json" ]; then
+  echo '{"thread":{"pendingRequestCount":1}}'
+  exit 0
+fi
+[ "$#" = 5 ] && [ "$1 $2 $3" = "thread list --project" ] && [ "$4" = "$PWD" ] && [ "$5" = "--json" ] || exit 2
+echo '${JSON.stringify([thread])}'
+`,
+    { mode: 0o700 },
+  );
+  const mock = join(workspace, "transport.mjs");
+  await writeFile(
+    mock,
+    `
+    import { appendFile, readFile } from "node:fs/promises";
+    globalThis.fetch = async (_, options) => {
+      await appendFile("requests", JSON.parse(options.body).content + "\\n");
+      const requests = await readFile("requests", "utf8");
+      return new Response(null, {status: requests.split("**확인이 필요해요").length === 2 ? 503 : 204});
+    };
+  `,
+  );
+  const tick = (...args: string[]) =>
+    exec(
+      process.execPath,
+      ["--import", mock, join(import.meta.dirname, "tick.ts"), "--workspace", workspace, ...args],
+      {
+        cwd: workspace,
+        env: { ...process.env, PERSONAL_AGENT_T3: cli, XDG_CONFIG_HOME: workspace },
+      },
+    );
+  assert.equal(JSON.parse((await tick("--dry-run")).stdout).link, thread.link);
+  await assert.rejects(readFile(join(workspace, ".state")), { code: "ENOENT" });
+  const requests = () => readFile(join(workspace, "requests"), "utf8");
+  await assert.rejects(requests(), { code: "ENOENT" });
+  assert.match((await tick()).stderr, /Notification failed/);
+  await tick();
+  await tick();
+  assert.equal(await requests(), `**확인이 필요해요: Review**\n${thread.link}\n`.repeat(2));
+  await writeFile(agent, "[invalid");
+  for (let i = 0; i < 4; i++) {
+    await assert.rejects(tick(), { code: 1 });
+    assert.equal((await requests()).split("**Scheduler problem**").length - 1, i >= 2 ? 1 : 0);
+  }
 });

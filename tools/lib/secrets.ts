@@ -105,11 +105,17 @@ export async function initIdentity() {
   return recipient();
 }
 
-async function location(workspace: string | undefined, scope: string, name?: string) {
+async function location(
+  workspace: string | undefined,
+  scope: string,
+  name?: string,
+  sharedRead = false,
+) {
   if (!scope || scope === "." || scope === ".." || /[/\\\p{Cc}]/u.test(scope))
     throw new Error("Invalid scope");
   if (name !== undefined && !secretName.test(name)) throw new Error("Invalid secret name");
   const root = await workspacePath(workspace);
+  if (scope === "shared" && sharedRead) return { dir: join(root, "shared/secrets") };
   const config = await workspaceConfig(root);
   if (scope !== "shared" && !Object.hasOwn(config.personas ?? {}, scope))
     throw new Error(`Unknown scope: ${scope}`);
@@ -147,7 +153,7 @@ export async function setSecret(workspace: string | undefined, scope: string, na
 }
 
 export async function readSecret(workspace: string | undefined, scope: string, name: string) {
-  const { dir } = await location(workspace, scope, name);
+  const { dir } = await location(workspace, scope, name, true);
   const key = await openIdentity(`${scope}/${name}`);
   try {
     const ciphertext = await readFile(join(dir, name + ".age")).catch((error) => {

@@ -1,17 +1,161 @@
+import { execFile } from "node:child_process";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { parseArgs } from "node:util";
+import { parseArgs, promisify } from "node:util";
 import * as v from "valibot";
+import { notify } from "./lib/notify.ts";
 import { parse } from "./lib/parse.ts";
 import { list, recordAttempts } from "./lib/scheduler.ts";
+import {
+  WatchStateFile,
+  awaitsOwner,
+  messages,
+  observe,
+  stuckThreads,
+  threadCondition,
+} from "./lib/watchdog.ts";
+import type { Condition } from "./lib/watchdog.ts";
 import {
   load,
   optionalFile,
   readState,
+  workspaceConfig,
   workspacePath,
   withStateLock,
   writeState,
+  writeStateFile,
 } from "./lib/workspace.ts";
+
+function message(error: unknown) {
+  return error instanceof Error ? error.message : String(error);
+}
+
+async function t3(...args: string[]) {
+  try {
+    const { stdout } = await promisify(execFile)(process.env.PERSONAL_AGENT_T3 || "t3", args, {
+      timeout: 15000,
+      killSignal: "SIGKILL",
+      maxBuffer: 64 * 1024 * 1024,
+    });
+    return stdout;
+  } catch (error) {
+    const [reason] = String((error as { stderr?: unknown }).stderr ?? "")
+      .trim()
+      .split("\n");
+    throw new Error(reason || message(error).split("\n")[0], { cause: error });
+  }
+}
+
+async function collect(root: string, dry: boolean | undefined, override?: number) {
+  let language = "en";
+  const conditions: Condition[] = [];
+  // One notification per kind of problem, however many personas it affects.
+  const problems = new Map<string, string[]>();
+  function problem(kind: string, detail: string) {
+    problems.set(kind, [...(problems.get(kind) ?? []), detail]);
+  }
+  function finish() {
+    for (const [kind, details] of problems)
+      conditions.push({
+        key: JSON.stringify(["problem", kind]),
+        scope: "shared",
+        threshold: 3,
+        title: messages(language).problem,
+        body: details.join("\n"),
+      });
+    return conditions;
+  }
+  let state, schedule, scheduled;
+  try {
+    state = await readState(root);
+    const config = await workspaceConfig(root);
+    language = config.language ?? "en";
+    schedule = await load(root, undefined, config);
+    scheduled = list(schedule, override ?? Date.now(), state);
+  } catch (error) {
+    console.error(message(error));
+    process.exitCode = 1;
+    problem("workspace", message(error));
+    return finish();
+  }
+  for (const item of scheduled.filter(({ status }) => status === "failed")) {
+    conditions.push({
+      key: JSON.stringify(["item", item.persona, item.id, item.occurrence]),
+      scope: item.persona,
+      threshold: 1,
+      title: messages(language).item + (item.text || item.id),
+    });
+  }
+  const configDir = process.env.XDG_CONFIG_HOME || join(homedir(), ".config");
+  const due = scheduled.filter((item) => item.status === "due");
+  let hooks: Record<string, string> | undefined = {};
+  if (due.length) {
+    try {
+      hooks = parse(
+        v.record(v.string(), v.string()),
+        JSON.parse((await optionalFile(join(configDir, "personal-agent", "hooks.json"))) || "{}"),
+        "hooks.json",
+      );
+    } catch (error) {
+      const text = message(error);
+      const detail = text.startsWith("Invalid ") ? text : `Invalid hooks.json: ${text}`;
+      console.error(detail);
+      process.exitCode = 1;
+      problem("hooks", detail);
+      hooks = undefined;
+    }
+  }
+  for (const { name: persona } of schedule.personas) {
+    const items = due.filter((item) => item.persona === persona);
+    if (!items.length) continue;
+    const body = JSON.stringify({ persona, items });
+    if (dry) console.log(body);
+    if (!hooks) continue;
+    const url = Object.hasOwn(hooks, persona) ? hooks[persona] : undefined;
+    if (!url) {
+      const error = `Missing wake URL for ${persona}`;
+      if (!dry) console.error(error);
+      problem("missing-hook", error);
+      continue;
+    }
+    if (dry) continue;
+    try {
+      const response = await fetch(url, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body,
+        redirect: "manual",
+        signal: AbortSignal.timeout(30000),
+      });
+      await response.body?.cancel();
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    } catch (error) {
+      const detail = `Wake failed for ${persona}: ${message(error)}`;
+      console.error(detail);
+      process.exitCode = 1;
+      problem("wake", detail);
+      continue;
+    }
+    state = recordAttempts(state, items, override ?? Date.now());
+    await writeState(root, state);
+  }
+  for (const scope of [...schedule.personas.map((p) => p.name), "shared"]) {
+    const directory = scope === "shared" ? root : join(root, "personas", scope);
+    try {
+      const listed = await t3("thread", "list", "--project", directory, "--json");
+      for (const thread of stuckThreads(listed)) {
+        if (thread.status === "waiting") {
+          const shown = await t3("thread", "show", thread.threadId, "--messages", "1", "--json");
+          if (!awaitsOwner(shown)) continue;
+        }
+        conditions.push(threadCondition(thread, scope, language));
+      }
+    } catch (error) {
+      problem("cli", `Cannot check threads for ${scope}: ${message(error)}`);
+    }
+  }
+  return finish();
+}
 
 async function main() {
   const { values } = parseArgs({
@@ -22,53 +166,32 @@ async function main() {
     },
   });
   const root = await workspacePath(values.workspace);
-  const schedule = await load(root);
   const dry = values["dry-run"];
+  const override = values.now ? Temporal.Instant.from(values.now).epochMilliseconds : undefined;
+
   async function run() {
-    const override = values.now ? Temporal.Instant.from(values.now).epochMilliseconds : undefined;
-    const now = override ?? Date.now();
-    let state = await readState(root);
-    const due = list(schedule, now, state).filter((item) => item.status === "due");
-    if (!due.length) return;
-    const configDir = process.env.XDG_CONFIG_HOME || join(homedir(), ".config");
-    const hooks = dry
-      ? {}
-      : parse(
-          v.record(v.string(), v.string()),
-          JSON.parse((await optionalFile(join(configDir, "personal-agent", "hooks.json"))) || "{}"),
-          "hooks.json",
-        );
-    for (const { name: persona } of schedule.personas) {
-      const items = due.filter((item) => item.persona === persona);
-      if (!items.length) continue;
-      const body = JSON.stringify({ persona, items });
+    const conditions = await collect(root, dry, override);
+    const path = join(root, ".state/watch.json");
+    const previous = parse(
+      WatchStateFile,
+      JSON.parse((await optionalFile(path)) || "{}"),
+      "watchdog state",
+    );
+    const { next, pending } = observe(conditions, previous);
+    if (!dry) await writeStateFile(path, next);
+    for (const { key, scope, title, body, link } of pending) {
       if (dry) {
-        console.log(body);
-        continue;
-      }
-      if (!Object.hasOwn(hooks, persona) || !hooks[persona]) {
-        console.error(`Missing wake URL for ${persona}`);
+        console.log(JSON.stringify({ scope, title, body, link }));
         continue;
       }
       try {
-        const response = await fetch(hooks[persona], {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body,
-          redirect: "manual",
-          signal: AbortSignal.timeout(30000),
-        });
-        await response.body?.cancel();
-        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        await notify(root, scope, { title, body, link });
       } catch (error) {
-        console.error(
-          `Wake failed for ${persona}: ${error instanceof Error ? error.message : error}`,
-        );
-        process.exitCode = 1;
+        console.error(message(error));
         continue;
       }
-      state = recordAttempts(state, items, override ?? Date.now());
-      await writeState(root, state);
+      next[key].sent = true;
+      await writeStateFile(path, next);
     }
   }
   if (dry) await run();
