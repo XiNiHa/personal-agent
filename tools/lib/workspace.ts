@@ -44,11 +44,15 @@ const Day = v.pipe(v.string(), v.regex(/^\d{4}-\d\d-\d\d$/));
 const PersonaName = v.pipe(
   v.string(),
   v.nonEmpty(),
-  v.check((name) => !name.includes("/") && name !== "." && name !== "..", "Invalid persona name"),
+  v.check(
+    (name) => !name.includes("/") && ![".", "..", "shared"].includes(name),
+    "Invalid persona name",
+  ),
 );
 const Config = v.object({
   timezone: v.string(),
   personas: v.optional(v.nullable(v.record(PersonaName, v.unknown()))),
+  secrets: v.optional(v.object({ recipients: v.optional(v.array(v.string())) })),
 });
 const Frontmatter = v.pipe(
   v.object({
@@ -98,12 +102,20 @@ function routine(id: string, markdown: string): Routine {
   if (data.every !== undefined) return { id, every: data.every };
   return { id, schedule: data.schedule!, days: data.days, validFor: data.valid_for };
 }
+export async function workspaceConfig(root: string) {
+  const text = await readFile(join(root, "agent.yaml"), "utf8");
+  let data;
+  try {
+    data = YAML.parse(text);
+  } catch (error) {
+    throw new Error(`Invalid agent.yaml: ${(error as Error).message.split("\n")[0]}`, {
+      cause: error,
+    });
+  }
+  return parse(Config, data, "agent.yaml");
+}
 export async function load(root: string, only?: string): Promise<Schedule> {
-  const config = parse(
-    Config,
-    YAML.parse(await readFile(join(root, "agent.yaml"), "utf8")),
-    "agent.yaml",
-  );
+  const config = await workspaceConfig(root);
   const names = Object.keys(config.personas ?? {});
   if (only !== undefined && !names.includes(only)) throw new Error(`Unknown persona: ${only}`);
   const adjustments = parse(
