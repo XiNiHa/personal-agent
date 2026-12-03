@@ -149,7 +149,7 @@ test("headless calls, declined cards, UI errors and audit failures block executi
   assert.match(log, /"argsHash":"[a-f0-9]{64}"/);
 });
 
-test("a changed or unreadable harness blocks every tool until shutdown at settlement", async (t) => {
+test("a changed or unreadable harness blocks every tool through the settlement grace period", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "gate-version-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   await mkdir(join(root, ".state"));
@@ -157,6 +157,7 @@ test("a changed or unreadable harness blocks every tool until shutdown at settle
   t.mock.property(process, "env", { ...process.env, PERSONAL_AGENT_SESSION_ROOT: root });
   const updated = "The harness was updated. Restart this session before using its tools.";
   const unreadable = "The harness version cannot be read. Ask the owner to check the installation.";
+  t.mock.timers.enable({ apis: ["Date", "setInterval"] });
   let blocked = 0;
   for (const scenario of ["updated", "approval", "unreadable later", "unreadable initially"]) {
     const reason = scenario === "unreadable initially" ? unreadable : updated;
@@ -164,6 +165,8 @@ test("a changed or unreadable harness blocks every tool until shutdown at settle
     let shutdowns = 0;
     let confirmations = 0;
     const ctx = {
+      isIdle: () => true,
+      hasPendingMessages: () => false,
       shutdown() {
         shutdowns++;
       },
@@ -180,6 +183,8 @@ test("a changed or unreadable harness blocks every tool until shutdown at settle
     gate(
       {
         registerTool() {},
+        getActiveTools: () => [],
+        setActiveTools() {},
         on(event: string, handler: (event: unknown, ctx: unknown) => unknown) {
           handlers.set(event, handler);
         },
@@ -192,6 +197,9 @@ test("a changed or unreadable harness blocks every tool until shutdown at settle
     );
     const settle = () => handlers.get("agent_settled")!({}, ctx);
     const call = (toolName: string) => handlers.get("tool_call")!({ toolName, input: {} }, ctx);
+    handlers.get("session_start")!({}, ctx);
+    t.mock.timers.tick(10_000);
+    assert.equal(shutdowns, 0);
     if (current) {
       assert.equal(await call("read"), undefined);
       await settle();
@@ -209,15 +217,64 @@ test("a changed or unreadable harness blocks every tool until shutdown at settle
     }
     assert.equal(confirmations, scenario === "approval" ? 1 : 0);
     assert.equal(shutdowns, 0);
+    t.mock.timers.tick(9000);
     await settle();
-    await settle();
+    assert.equal(shutdowns, 0);
+    t.mock.timers.tick(1000);
+    assert.equal(shutdowns, 0);
+    t.mock.timers.tick(10_000);
     assert.equal(shutdowns, 1);
+    t.mock.timers.tick(10_000);
+    assert.equal(shutdowns, 1);
+    handlers.get("session_shutdown")!({}, ctx);
   }
   const log = await readFile(join(root, ".state/gate.log"), "utf8");
   const logged = (reason: string) =>
     log.split(`"decision":"blocked","rule":"${reason}"`).length - 1;
   assert.equal(logged(updated) + logged(unreadable), blocked);
   assert.equal(logged(unreadable), 3);
+});
+
+test("idle polling keeps one timer per session and waits for running and queued work", (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setInterval"] });
+  const handlers = new Map<string, (event: unknown, ctx: unknown) => unknown>();
+  let current = "first";
+  const version = t.mock.fn(() => current);
+  gate(
+    {
+      registerTool() {},
+      getActiveTools: () => [],
+      setActiveTools() {},
+      on(event: string, handler: (event: unknown, ctx: unknown) => unknown) {
+        handlers.set(event, handler);
+      },
+    } as unknown as ExtensionAPI,
+    undefined,
+    version,
+  );
+  let idle = false;
+  let pending = false;
+  const shutdown = t.mock.fn();
+  const ctx = { isIdle: () => idle, hasPendingMessages: () => pending, shutdown };
+  const emit = (name: string) => handlers.get(name)!({}, ctx);
+  emit("session_start");
+  emit("session_start");
+  t.mock.timers.tick(10_000);
+  assert.equal(version.mock.callCount(), 2);
+  emit("session_shutdown");
+  current = "second";
+  t.mock.timers.tick(10_000);
+  assert.equal(version.mock.callCount(), 2);
+  emit("session_start");
+  t.mock.timers.tick(10_000);
+  assert.equal(shutdown.mock.callCount(), 0);
+  idle = true;
+  pending = true;
+  t.mock.timers.tick(10_000);
+  assert.equal(shutdown.mock.callCount(), 0);
+  pending = false;
+  t.mock.timers.tick(10_000);
+  assert.equal(shutdown.mock.callCount(), 1);
 });
 
 test("browser session approval, routing, snapshot context and private audit", async (t) => {

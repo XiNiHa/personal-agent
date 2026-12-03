@@ -1,4 +1,8 @@
-import { getAgentDir, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import {
+  getAgentDir,
+  type ExtensionAPI,
+  type ExtensionContext,
+} from "@earendil-works/pi-coding-agent";
 import { execFileSync } from "node:child_process";
 import { appendFileSync } from "node:fs";
 import { createHash } from "node:crypto";
@@ -110,12 +114,28 @@ export default function gate(pi: ExtensionAPI, judge?: Judge, readVersion = harn
   let changed = initial === undefined;
   const checkVersion = () => (changed ||= version() !== initial);
   let shutdownRequested = false;
-  pi.on("agent_settled", (_event, ctx) => {
-    if (checkVersion() && !shutdownRequested) {
+  let sessionCtx: ExtensionContext;
+  let timer: NodeJS.Timeout | undefined;
+  let quietSince = 0;
+  let settled = false;
+  function endWhenIdle() {
+    if (shutdownRequested || !checkVersion() || (!settled && initial === undefined)) return;
+    // The host records a turn as failed when Pi exits before it has finalized that turn.
+    if (Date.now() - quietSince < 5000) return;
+    try {
+      if (!sessionCtx.isIdle() || sessionCtx.hasPendingMessages()) return;
       shutdownRequested = true;
-      ctx.shutdown();
+      sessionCtx.shutdown();
+    } catch {
+      // Pi invalidates extension contexts on session replacement or reload.
+      clearInterval(timer);
     }
+  }
+  pi.on("agent_settled", () => {
+    quietSince = Date.now();
+    settled = true;
   });
+  pi.on("session_shutdown", () => clearInterval(timer));
   const root = process.env.PERSONAL_AGENT_SESSION_ROOT || undefined;
   const log = join(root ? join(root, ".state") : getAgentDir(), "gate.log");
   const cwd = process.cwd();
@@ -130,7 +150,12 @@ export default function gate(pi: ExtensionAPI, judge?: Judge, readVersion = harn
   sandboxTools(pi, import.meta.dirname);
   trustedTools(pi, import.meta.dirname, root);
   calendar(pi);
-  pi.on("session_start", () => {
+  pi.on("session_start", (_event, ctx) => {
+    sessionCtx = ctx;
+    quietSince = Date.now();
+    settled = false;
+    clearInterval(timer);
+    timer = setInterval(endWhenIdle, 10_000).unref();
     browser = startBrowser();
     pi.setActiveTools(pi.getActiveTools().filter((name) => !concealed.includes(name)));
   });
