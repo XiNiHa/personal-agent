@@ -1,4 +1,5 @@
 import type { ExtensionAPI, ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { readFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 import * as v from "valibot";
 import { parse } from "../tools/lib/parse.ts";
@@ -79,6 +80,37 @@ export function trustedTools(
       const text = await vault(
         result.output,
         async (prompt) => {
+          const card = ctx.tools.find(({ name }) =>
+            ["mcp__t3-code__request_secret", "mcp__t3_code__request_secret"].includes(name),
+          );
+          if (card) {
+            const outcome = await ctx.executeTool(card.name, {
+              label: "Vault authenticator code",
+              reason: prompt,
+              delivery: "file",
+            });
+            const content = outcome.result.content[0];
+            if (outcome.isError || content?.type !== "text") return undefined;
+            try {
+              const reply = parse(
+                v.pipe(
+                  v.string(),
+                  v.parseJson(),
+                  v.object({ status: v.string(), file: v.optional(v.string()) }),
+                ),
+                content.text,
+                "secret card response",
+              );
+              if (reply.status !== "saved" || !reply.file) return undefined;
+              return parse(
+                v.pipe(v.string(), v.trim(), v.regex(/^\d{6}$/)),
+                await readFile(reply.file, "utf8"),
+                "authenticator code",
+              );
+            } catch {
+              return undefined;
+            }
+          }
           if (!ctx.hasUI)
             throw new Error(
               "Ask the owner to open an interactive session for this vault operation.",

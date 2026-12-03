@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -65,10 +65,23 @@ test("CLI and registered vault tool prompt for the actual operation and name", a
     undefined,
     path,
   );
+  let cardName: string | undefined;
+  let cardReply: object;
+  const cardCalls: unknown[] = [];
   const call = (args: object, hasUI = true) =>
-    tool.execute("", args, undefined, undefined, { hasUI, ui: { input: ask } } as Parameters<
-      typeof tool.execute
-    >[4]);
+    tool.execute("", args, undefined, undefined, {
+      hasUI,
+      ui: { input: ask },
+      tools: cardName ? [{ name: cardName }] : [],
+      async executeTool(name: string, cardArgs: unknown) {
+        assert.equal(name, cardName);
+        cardCalls.push(cardArgs);
+        return {
+          isError: false,
+          result: { content: [{ type: "text", text: JSON.stringify(cardReply) }] },
+        };
+      },
+    } as unknown as Parameters<typeof tool.execute>[4]);
   await assert.rejects(call({ op: "get", name: "example" }, false), /interactive session/);
   await assert.rejects(call({ op: "get", name: "example", code: "123456" }), /Invalid vault/);
   await assert.rejects(call({ op: "delete", name: "example" }), /Invalid vault/);
@@ -103,6 +116,31 @@ test("CLI and registered vault tool prompt for the actual operation and name", a
       get,
     ],
   );
+  cardName = "mcp__t3-code__request_secret";
+  const file = join(dir, "card-code");
+  await writeFile(file, "654321");
+  cardReply = { status: "saved", file };
+  const getArgs = { op: "get", name: "example" };
+  assert.deepEqual((await call(getArgs, false)).content, [{ type: "text", text: "fixture\n" }]);
+  assert.deepEqual(JSON.parse(requests.at(-1)!), { ...getArgs, code: "654321" });
+  cardName = "mcp__t3_code__request_secret";
+  cardReply = { status: "declined", file };
+  const count = requests.length;
+  const setArgs = { op: "set", name: "example", value: "private fixture" };
+  await assert.rejects(call(setArgs), { message: "A six-digit authenticator code is required" });
+  assert.deepEqual(
+    cardCalls,
+    ["get", "set"].map((op) => ({
+      label: "Vault authenticator code",
+      reason: expectedPrompt(`${op} secret "example"`),
+      delivery: "file",
+    })),
+  );
+  await writeFile(file, "invalid private fixture");
+  cardReply = { status: "saved", file };
+  await assert.rejects(call(getArgs), { message: "A six-digit authenticator code is required" });
+  assert.equal(requests.length, count);
+
   response = { names: [42] };
   await assert.rejects(cli("list"), /Invalid vault list/);
 });
