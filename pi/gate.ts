@@ -2,9 +2,10 @@ import { getAgentDir, type ExtensionAPI } from "@earendil-works/pi-coding-agent"
 import { createHash } from "node:crypto";
 import { appendFile, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import * as v from "valibot";
 import { parse } from "../tools/lib/parse.ts";
+import { browserSession, browserTool, modelJudge, type Judge, type Rule } from "./browser-gate.ts";
 import calendar from "./google-calendar.ts";
 import { sandboxTools } from "./sandbox-tools.ts";
 import { trustedTools } from "./trusted-tools.ts";
@@ -72,40 +73,59 @@ async function readPeers() {
   }
 }
 
-export default function gate(pi: ExtensionAPI) {
+export default function gate(pi: ExtensionAPI, judge?: Judge) {
   const root = process.env.PERSONAL_AGENT_SESSION_ROOT || undefined;
   const log = join(root ? join(root, ".state") : getAgentDir(), "gate.log");
+  const cwd = process.cwd();
+  const profile =
+    root && dirname(cwd) === join(root, "personas") ? "agent-" + basename(cwd) : undefined;
+  const startBrowser = () => browserSession(judge ?? modelJudge(root), profile);
+  let browser = startBrowser();
+  pi.on("tool_result", (event) => {
+    const tool = browserTool(event.toolName);
+    if (tool) browser.observe(event, tool);
+  });
   sandboxTools(pi, import.meta.dirname);
   trustedTools(pi, import.meta.dirname, root);
   calendar(pi);
   pi.on("session_start", () => {
+    browser = startBrowser();
     pi.setActiveTools(pi.getActiveTools().filter((name) => !concealed.includes(name)));
   });
   pi.on("tool_call", async (event, ctx) => {
     let decision = "blocked",
       rule = "Invalid tool request",
       argsHash = "";
+    let auditRule: string | undefined;
+    const session = browser;
     try {
       const json = JSON.stringify(event.input);
       argsHash = createHash("sha256").update(json).digest("hex");
       const args = parse(v.record(v.string(), v.unknown()), event.input, "arguments");
       const name = event.toolName;
-      const [action, reason] = decide(
-        name,
-        args,
-        hostPrefix.test(name) && name.replace(hostPrefix, "") === "t3_thread_send"
-          ? await readPeers()
-          : [],
-      );
+      const tool = browserTool(name);
+      const [action, reason, description, detail]: Rule = tool
+        ? await session.decide(tool, args, ctx)
+        : decide(
+            name,
+            args,
+            hostPrefix.test(name) && name.replace(hostPrefix, "") === "t3_thread_send"
+              ? await readPeers()
+              : [],
+          );
       rule = reason;
+      if (tool) auditRule = reason;
       if (action === "allow") decision = "allowed";
       if (action === "ask" && !ctx.hasUI)
         rule = "This call needs the owner's approval, and the owner is not present.";
       if (action === "ask" && ctx.hasUI) {
-        const summary = JSON.stringify(args, null, 2).replace(
-          /[\p{Cf}\u007f-\u009f\u2028\u2029]/gu,
-          "�",
-        );
+        const summary = (
+          (detail ?? (tool ? reason : "")) +
+          "\n" +
+          (description ?? JSON.stringify(args, null, 2))
+        )
+          .trimStart()
+          .replace(/[\p{Cf}\u007f-\u009f\u2028\u2029]/gu, "�");
         // The owner approves what the card shows, so a request the card cannot show whole is not asked.
         if (summary.length > maxSummary)
           rule = "This call is too long to show the owner for approval.";
@@ -116,12 +136,16 @@ export default function gate(pi: ExtensionAPI) {
     } catch {
       rule = "Gate failed. Ask the owner to check the gate configuration.";
     }
+    if (session !== browser && browserTool(event.toolName)) {
+      decision = "blocked";
+      rule = "Browser session replaced. Retry in the current session.";
+    }
     try {
       const entry = {
         at: new Date().toISOString(),
         tool: event.toolName,
         decision,
-        rule,
+        rule: auditRule && auditRule !== rule ? auditRule + ": " + rule : rule,
         argsHash,
       };
       await appendFile(log, JSON.stringify(entry) + "\n", { mode: 0o600 });

@@ -64,6 +64,11 @@ export const Config = v.object({
       ),
     ),
   ),
+  gate: v.optional(
+    v.object({
+      model: v.optional(v.pipe(v.string(), v.regex(/^[^/\s]+\/[^\s/]+(?:\/[^\s/]+)*$/))),
+    }),
+  ),
   language: v.optional(v.string()),
   secrets: v.optional(v.object({ recipients: v.optional(v.array(v.string())) })),
 });

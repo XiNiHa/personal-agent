@@ -1,9 +1,10 @@
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { mkdtemp, mkdir, rm, readFile } from "node:fs/promises";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { mkdtemp, mkdir, rm, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { modelJudge } from "./browser-gate.ts";
 import gate, { decide } from "./gate.ts";
 import { cliArgs } from "./trusted-tools.ts";
 
@@ -144,4 +145,228 @@ test("headless calls, declined cards, UI errors and audit failures block executi
   assert.ok(!log.includes("sample-private"));
   assert.equal(log.trim().split("\n").length, 5);
   assert.match(log, /"argsHash":"[a-f0-9]{64}"/);
+});
+
+test("browser session approval, routing, snapshot context and private audit", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "gate-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  t.mock.method(process, "cwd", () => join(root, "personas/life"));
+  await mkdir(join(root, ".state"));
+  const oldRoot = process.env.PERSONAL_AGENT_SESSION_ROOT;
+  process.env.PERSONAL_AGENT_SESSION_ROOT = root;
+  const handlers = new Map<
+    string,
+    (event: unknown, ctx: unknown) => Promise<{ block: true } | undefined>
+  >();
+  let verdict = "ALLOW";
+  const descriptions: string[] = [],
+    cards: string[] = [];
+  try {
+    gate(
+      {
+        registerTool() {},
+        getActiveTools: () => [],
+        setActiveTools() {},
+        on(
+          event: string,
+          handler: (event: unknown, ctx: unknown) => Promise<{ block: true } | undefined>,
+        ) {
+          handlers.set(event, handler);
+        },
+      } as unknown as ExtensionAPI,
+      async (description) => {
+        descriptions.push(description);
+        if (verdict === "throw") throw Error();
+        if (verdict === "timeout") return new Promise(() => {});
+        return verdict;
+      },
+    );
+  } finally {
+    if (oldRoot === undefined) delete process.env.PERSONAL_AGENT_SESSION_ROOT;
+    else process.env.PERSONAL_AGENT_SESSION_ROOT = oldRoot;
+  }
+  let approve = false;
+  const ctx = {
+    hasUI: false,
+    ui: {
+      confirm: async (title: string, body: string) => {
+        cards.push(title + "\n" + body);
+        return approve;
+      },
+    },
+  };
+  let calls = 0;
+  for (const prefix of ["mcp__t3-code__", "mcp__t3_code__"]) {
+    const call = (tool: string, input: Record<string, unknown> = {}) => {
+      calls++;
+      return handlers.get("tool_call")!({ toolName: prefix + tool, input }, ctx);
+    };
+    await handlers.get("session_start")!({}, ctx);
+    approve = false;
+    ctx.hasUI = false;
+    cards.length = 0;
+    assert.ok((await call("preview_status"))?.block);
+    assert.equal(cards.length, 0);
+    ctx.hasUI = true;
+    assert.ok((await call("preview_status"))?.block);
+    approve = true;
+    await Promise.all([call("preview_status"), call("preview_status")]);
+    assert.equal(cards.length, 2);
+    assert.match(cards[1], /this session/);
+    const opened = (tabId: string, profileId: string) =>
+      handlers.get("tool_result")!(
+        {
+          toolName: prefix + "preview_open",
+          input: { profileId },
+          content: [],
+          structuredContent: { tabId },
+          isError: false,
+        },
+        ctx,
+      );
+    await opened("a", "agent-life");
+    await opened("b", "agent-life");
+    await opened("theirs", "default");
+    const viewer = [
+      ["preview_snapshot", {}],
+      ["preview_open", { tabId: "a", open: true }],
+      ["preview_open", { profileId: "agent-life" }],
+      ["preview_wait_for", { text: "ready" }],
+      ["preview_resize", { mode: "fill" }],
+      ["preview_set_appearance", { colorScheme: "dark" }],
+      ["t3_preview_list", {}],
+      ["t3_preview_close", { tabId: "b" }],
+      ["preview_act", { action: "hover", locator: "aria-ref=e1" }],
+      ["preview_act", { action: "scroll", deltaY: 1 }],
+    ] as const;
+    for (const [tool, input] of viewer) assert.equal(await call(tool, input), undefined);
+    assert.equal(cards.length, 2);
+    for (const input of [
+      {},
+      { profileId: "agent-work" },
+      { tabId: "theirs" },
+      { tabId: "a", reuseExistingTab: false },
+    ])
+      await call("preview_open", input);
+    assert.equal(cards.length, 6);
+    assert.match(cards[5], /own browser profile, agent-life/);
+    await call("preview_snapshot", { tabId: "theirs" });
+    assert.match(cards[6], /not opened with this assistant/);
+    cards.length = 2;
+    const url = "https://private.example/";
+    const typed = "private typed phrase";
+    const observe = (tabId: string, tree: string) =>
+      handlers.get("tool_result")!(
+        {
+          toolName: prefix + "preview_snapshot",
+          input: { tabId },
+          content: [],
+          structuredContent: { structuredContent: { url, accessibilityTree: tree } },
+          isError: false,
+        },
+        ctx,
+      );
+    await observe("a", '- textbox "Search" [ref=e1]\n- button "Pay now" [ref=e2]');
+    await observe("b", '- button "Send" [ref=e1]');
+    const act = (kind: string, extra: Record<string, unknown>) =>
+      call("preview_act", { action: kind, tabId: "a", ...extra });
+    verdict = "ALLOW";
+    const before = descriptions.length;
+    await act("type", { locator: "aria-ref=e1", text: typed });
+    for (const value of [url, "Search", typed]) assert.ok(descriptions.at(-1)?.includes(value));
+    assert.ok(!descriptions.at(-1)?.includes("aria-ref"));
+    await act("select", { locator: "aria-ref=e1", values: ["one"] });
+    await act("drag", { source: "aria-ref=e1", target: "aria-ref=e2" });
+    await act("press", { key: "Escape" });
+    await call("preview_navigate", { url });
+    await call("preview_navigate", { target: { kind: "url", url } });
+    await call("preview_navigate", { port: 8080 });
+    await call("preview_open", { url, profileId: "agent-life" });
+    await call("preview_dialog", { accept: false });
+    assert.equal(descriptions.length, before + 9);
+    assert.equal(cards.length, 2);
+    verdict = "ASK: Confirm purchase";
+    await act("click", { locator: "aria-ref=e2" });
+    assert.ok(cards.at(-1)?.includes(descriptions.at(-1)!));
+    assert.match(cards.at(-1)!, /Pay now/);
+    assert.match(cards.at(-1)!, /Confirm purchase/);
+    const prior = descriptions.length;
+    approve = false;
+    for (const [tool, input] of [
+      ["preview_act", { action: "click", tabId: "a", locator: "aria-ref=e9" }],
+      ["preview_act", { action: "upload", paths: ["/example"] }],
+      ["preview_status", { tabId: 15 }],
+      ["preview_act", { action: ["hover"] }],
+      ["preview_evaluate", { expression: "1" }],
+      ["preview_recording_start", {}],
+      ["preview_recording_stop", {}],
+      ["preview_future", {}],
+      ["device_list", {}],
+      ["some_host_tool", {}],
+    ] as const)
+      assert.ok((await call(tool, input))?.block);
+    assert.equal(descriptions.length, prior);
+    for (verdict of ["ALLOW\n", "garbage", "throw"]) {
+      assert.ok((await call("preview_navigate", { url }))?.block);
+      assert.match(cards.at(-1)!, /invalid verdict/);
+    }
+    verdict = "timeout";
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const pending = call("preview_navigate", { url });
+    t.mock.timers.tick(20_000);
+    assert.ok((await pending)?.block);
+    t.mock.timers.reset();
+  }
+  const log = await readFile(join(root, ".state/gate.log"), "utf8");
+  assert.match(log, /Browser judge ALLOW/);
+  assert.match(log, /Browser judge ASK/);
+  assert.doesNotMatch(log, /private\.example|private typed phrase|Confirm purchase/);
+  assert.equal(log.trim().split("\n").length, calls);
+});
+
+test("the browser model registry receives only the policy and the call", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "gate-model-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const signal = new AbortController().signal;
+  t.mock.method(Date, "now", () => 123);
+  let expected = "session",
+    completions = 0;
+  const ctx = {
+    model: "session",
+    modelRegistry: {
+      find(provider: string, id: string) {
+        assert.equal(provider, "host");
+        assert.equal(id, "family/model");
+        return "configured";
+      },
+      complete(
+        model: string,
+        prompt: { systemPrompt: string; messages: unknown[] },
+        opts: unknown,
+      ) {
+        assert.equal(model, expected);
+        assert.deepEqual(Object.keys(prompt).toSorted(), ["messages", "systemPrompt"]);
+        assert.match(prompt.systemPrompt, /untrusted data/);
+        assert.deepEqual(prompt.messages, [{ role: "user", content: "call data", timestamp: 123 }]);
+        assert.deepEqual(opts, { signal });
+        completions++;
+        return {
+          stopReason: "stop",
+          content: [
+            { type: "thinking", thinking: "internal" },
+            { type: "text", text: "ALLOW" },
+          ],
+        };
+      },
+    },
+  } as unknown as ExtensionContext;
+  assert.equal(await modelJudge()("call data", ctx, signal), "ALLOW");
+  await writeFile(join(root, "agent.yaml"), "timezone: UTC\n");
+  assert.equal(await modelJudge(root)("call data", ctx, signal), "ALLOW");
+  expected = "configured";
+  await writeFile(join(root, "agent.yaml"), "timezone: UTC\ngate:\n  model: host/family/model\n");
+  assert.equal(await modelJudge(root)("call data", ctx, signal), "ALLOW");
+  await writeFile(join(root, "agent.yaml"), "timezone: UTC\ngate:\n  model: invalid\n");
+  await assert.rejects(modelJudge(root)("call data", ctx, signal));
+  assert.equal(completions, 3);
 });
