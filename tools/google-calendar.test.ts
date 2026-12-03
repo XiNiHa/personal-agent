@@ -1,0 +1,188 @@
+import assert from "node:assert/strict";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import type {
+  ExtensionAPI,
+  ExtensionToolContext,
+  ToolDefinition,
+} from "@earendil-works/pi-coding-agent";
+import calendar from "../pi/google-calendar.ts";
+import { request } from "./lib/mcp-stateless.ts";
+
+const token = "fixture-access-token";
+const state = "fixture-request-state";
+const inputSchema = { type: "object", properties: { label: { type: "string" } } };
+const annotations = { readOnlyHint: false, destructiveHint: true };
+const tool = { name: "create_event", description: "Calendar event", inputSchema, annotations };
+const content = [{ type: "text", text: "Event details" }];
+const complete = { resultType: "complete", content, structuredContent: { title: "Event" } };
+const schema = {
+  type: "object",
+  required: ["choice"],
+  properties: {
+    choice: { type: "string", enum: ["ALLOW_ONCE", "ALLOW_TOOL_ALWAYS", "DENY_ONCE"] },
+  },
+};
+
+async function setup(t: test.TestContext, failList = false) {
+  const root = await mkdtemp(join(tmpdir(), "calendar-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await writeFile(join(root, "agent.yaml"), "");
+  const tools = new Map<string, ToolDefinition>();
+  let start: (event: unknown, ctx: ExtensionToolContext) => Promise<void>;
+  const pi = {
+    on(event: string, fn: typeof start) {
+      assert.equal(event, "session_start");
+      start = fn;
+    },
+    registerTool(def: ToolDefinition) {
+      tools.set(def.name, def);
+    },
+    getAllTools: () => [{ name: "read" }, { name: "tool_search" }],
+    getActiveTools: () => active,
+    setActiveTools(names: string[]) {
+      active = names;
+    },
+  };
+  let active = ["read"];
+  const dialogs: string[] = [],
+    notifications: string[] = [],
+    answers: unknown[] = [];
+  let allow = true;
+  let requestedSchema: unknown = schema;
+  const ctx = {
+    cwd: join(root, "personas", "demo-persona", "subdir"),
+    hasUI: true,
+    ui: {
+      confirm: async (title: string, message: string) => {
+        dialogs.push(title + "\n" + message);
+        return allow;
+      },
+      notify: (message: string) => notifications.push(message),
+    },
+  } as unknown as ExtensionToolContext;
+  const send: typeof fetch = async (_url, init) => {
+    const { method, params } = JSON.parse(String(init?.body));
+    let result;
+    if (method === "tools/list") {
+      if (failList) throw new Error(token);
+      result = { tools: [tool, { ...tool, name: "get_event" }] };
+    } else if (params.name === "get_event") result = complete;
+    else if (params.inputResponses) {
+      assert.ok(params.requestState === state + params.arguments.label);
+      const answer = params.inputResponses.approval;
+      answers.push(answer);
+      result =
+        answer.content?.choice === "ALLOW_ONCE"
+          ? complete
+          : { ...complete, isError: true, content: [{ type: "text", text: "Action canceled." }] };
+    } else
+      result = {
+        resultType: "input_required",
+        requestState: state + params.arguments.label,
+        inputRequests: {
+          approval: {
+            method: "elicitation/create",
+            params: {
+              mode: "form",
+              message: "Google draft " + params.arguments.label,
+              requestedSchema,
+            },
+          },
+        },
+      };
+    return Response.json({ jsonrpc: "2.0", id: 1, result });
+  };
+  calendar(pi as unknown as ExtensionAPI, {
+    credentials: async (ws, persona) => {
+      assert.ok(ws === root && persona === "demo-persona");
+      return { token, containsSecret: () => false };
+    },
+    request: (method, params, auth, input, signal) =>
+      request(method, params, auth, input, signal, send),
+  });
+  await start!({}, { ...ctx, cwd: root });
+  assert.equal(tools.size, 0);
+  await start!({}, ctx);
+  const call = (name: string, label: string) =>
+    tools
+      .get("mcp__calendar_demo_persona__" + name)!
+      .execute("", { label }, undefined, undefined, ctx);
+  t.after(() => {
+    assert.ok(
+      ![token, state].some((s) => JSON.stringify([...notifications, ...dialogs]).includes(s)),
+    );
+    assert.ok(!JSON.stringify(answers).includes("ALLOW_TOOL_ALWAYS"));
+  });
+  return {
+    tools,
+    activeTools: () => active,
+    call,
+    ctx,
+    dialogs,
+    answers,
+    notifications,
+    deny: () => {
+      allow = false;
+    },
+    unsupported: () => {
+      requestedSchema = {
+        ...schema,
+        properties: { ...schema.properties, extra: { type: "boolean" } },
+      };
+    },
+  };
+}
+
+test("registers deferred native names and schemas, reads, and batches owner decisions", async (t) => {
+  const f = await setup(t);
+  const def = f.tools.get("mcp__calendar_demo_persona__create_event")!;
+  assert.equal(f.tools.size, 2);
+  assert.equal(def.exposure, "deferred");
+  assert.deepEqual(f.activeTools(), ["read", "tool_search"]);
+  assert.equal(def.namespace?.name, "mcp__calendar_demo_persona");
+  assert.deepEqual(def.parameters, inputSchema);
+  assert.deepEqual(def.annotations, annotations);
+  assert.equal(def.description, tool.description);
+  const read = await f.call("get_event", "read");
+  assert.deepEqual(read.content, content);
+  assert.deepEqual(read.structuredContent, complete.structuredContent);
+  assert.equal(f.dialogs.length, 0);
+  const writes = await Promise.all(["alpha", "beta"].map((label) => f.call("create_event", label)));
+  assert.ok(writes.every((x) => !x.isError));
+  assert.equal(f.dialogs.length, 1);
+  for (const label of ["alpha", "beta"]) assert.ok(f.dialogs[0].includes("Google draft " + label));
+  f.deny();
+  const denied = await f.call("create_event", "later");
+  assert.equal(f.dialogs.length, 2);
+  assert.ok(denied.isError);
+  assert.deepEqual(
+    f.answers,
+    ["ALLOW_ONCE", "ALLOW_ONCE", "DENY_ONCE"].map((choice) => ({
+      action: "accept",
+      content: { choice },
+    })),
+  );
+});
+
+test("headless and unknown forms fail closed", async (t) => {
+  const f = await setup(t);
+  f.ctx.hasUI = false;
+  await assert.rejects(f.call("create_event", "absent"), /owner present/);
+  f.ctx.hasUI = true;
+  f.unsupported();
+  await assert.rejects(f.call("create_event", "unknown"), /Unsupported/);
+  assert.deepEqual(f.answers, [
+    { action: "accept", content: { choice: "DENY_ONCE" } },
+    { action: "decline" },
+  ]);
+  assert.equal(f.dialogs.length, 0);
+});
+
+test("discovery failure leaves a usable session", async (t) => {
+  const f = await setup(t, true);
+  assert.equal(f.tools.size, 0);
+  assert.equal(f.notifications.length, 1);
+});

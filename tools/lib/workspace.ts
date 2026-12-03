@@ -20,7 +20,11 @@ export async function optionalFile(path: string) {
 export async function workspacePath(option?: string) {
   const explicit = option ?? process.env.PERSONAL_AGENT_WORKSPACE;
   if (explicit) return resolve(explicit);
-  let dir = process.cwd();
+  const root = await nearestWorkspace(process.cwd());
+  if (!root) throw new Error("Cannot find workspace with agent.yaml");
+  return root;
+}
+export async function nearestWorkspace(dir: string) {
   while (true) {
     try {
       await readFile(join(dir, "agent.yaml"));
@@ -28,7 +32,7 @@ export async function workspacePath(option?: string) {
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
-    if (dir === dirname(dir)) throw new Error("Cannot find workspace with agent.yaml");
+    if (dir === dirname(dir)) return undefined;
     dir = dirname(dir);
   }
 }

@@ -124,6 +124,15 @@ async function location(
 }
 
 export async function setSecret(workspace: string | undefined, scope: string, name: string) {
+  return setSecretValue(workspace, scope, name, await buffer(process.stdin));
+}
+
+export async function setSecretValue(
+  workspace: string | undefined,
+  scope: string,
+  name: string,
+  value: Buffer,
+) {
   const { dir, recipients } = await location(workspace, scope, name);
   const id = `${scope}/${name}`;
   if (!recipients?.length) throw new Error(`No valid recipients configured for ${id}`);
@@ -133,7 +142,7 @@ export async function setSecret(workspace: string | undefined, scope: string, na
     "age",
     recipients.flatMap((r) => ["-r", r]),
     `Encryption failed for ${id}`,
-    await buffer(process.stdin),
+    value,
   );
   await mkdir(dir, { recursive: true });
   const temp = join(dir, randomUUID());

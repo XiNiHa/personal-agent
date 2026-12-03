@@ -15,6 +15,7 @@
   "dependencies": {
     "@earendil-works/pi-coding-agent": "1.7.0",
     "@mozilla/readability": "0.6.0",
+    "google-auth-library": "10.9.1",
     "linkedom": "0.18.15",
     "turndown": "7.2.5",
     "valibot": "1.5.0",
