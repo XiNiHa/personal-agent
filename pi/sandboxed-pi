@@ -1,12 +1,17 @@
 #!/bin/bash
-# Runs Pi inside a bubblewrap sandbox. The agent sees its workspace, this harness, and the few
-# files Pi and the host application need; the rest of the machine does not exist for it. The
-# network stays open, so the sandbox confines files and processes, not connections.
+# Runs Pi inside a bubblewrap sandbox, and runs what the model does inside a second one.
 #
-# No session can create a name in a directory where programs outside the sandbox look for
-# configuration: the workspace root, shared/ and a persona's own directory stay read-only, and
-# so does the git repository. A session writes inside what already exists in shared/ and in the
-# persona's directory, and in .state/.
+# The outer sandbox holds the Pi process and its extensions, which are trusted: they keep the
+# model's credentials, the connection to the host application and the agent's secret key, reach
+# the network, and write the workspace's git repository and .state/. Of the machine they see the
+# workspace, this harness and a few files; the workspace is read-only except for .state/, .git
+# and the entries that already exist in shared/ and in the session's persona directory.
+#
+# The inner sandbox is where the model's shell commands and file tools run. It has the same
+# files without the credentials, the key, the Pi process or a network, and with .git and
+# .state/ read-only. No session can create a name at the workspace root, in shared/ or at the
+# top of a persona's directory, where programs outside the sandbox look for configuration, and
+# none can change a persona's instructions or a secret store.
 set -euo pipefail
 
 fail() {
@@ -19,14 +24,37 @@ command -v bwrap >/dev/null || fail "bubblewrap (bwrap) is not installed"
 home="$HOME"
 config="${XDG_CONFIG_HOME:-$home/.config}/personal-agent"
 harness="$(readlink -f "$(dirname "${BASH_SOURCE[0]}")/..")"
-[ -x "$harness/node_modules/.bin/pi" ] || fail "no Pi under $harness"
-node="$(node -p process.execPath)"
 
 # The workspace is the repository that holds this harness as a submodule. It is never looked up
 # from the working directory, where an agent could have prepared something that resembles one.
 workspace="$(readlink -m "${PERSONAL_AGENT_WORKSPACE:-$harness/..}")"
 agent_dir="$(readlink -m "${PI_CODING_AGENT_DIR:-$home/.pi/agent}")"
 [[ "$agent_dir" != "$workspace"/* ]] || fail "the agent directory must lie outside the workspace"
+
+# The inner sandbox, started by the gate extension from inside the outer one.
+if [[ "${1:-}" == --inner ]]; then
+  [[ "${PERSONAL_AGENT_OUTER:-}" == 1 ]] || fail "inner mode runs only inside the outer sandbox"
+  shift
+  args=(
+    --die-with-parent --new-session --unshare-pid --unshare-net --unshare-ipc
+    # Everything the outer sandbox shows, minus what is taken away below. Of /tmp only
+    # /tmp/work stays writable, so the model cannot touch the files Pi keeps there.
+    --dev-bind / / --remount-ro / --remount-ro "$home" --remount-ro /tmp
+    --proc /proc --dev /dev --tmpfs /run --tmpfs "$agent_dir"
+  )
+  [ ! -d "$config" ] || args+=(--tmpfs "$config")
+  for dir in "$workspace/.state" "$workspace/.git"; do
+    [ ! -d "$dir" ] || args+=(--ro-bind "$dir" "$dir")
+  done
+  # bwrap is the first process of the new namespace and its environment can be read there, so
+  # the host's variables are dropped before it starts.
+  clean=("PATH=$PATH" "HOME=$home" "LANG=${LANG:-C.UTF-8}" "TMPDIR=/tmp/work")
+  [ -z "${PERSONAL_AGENT_WORKSPACE:-}" ] || clean+=("PERSONAL_AGENT_WORKSPACE=$workspace")
+  exec /usr/bin/env -i "${clean[@]}" /usr/bin/bwrap "${args[@]}" -- "$@"
+fi
+
+[ -x "$harness/node_modules/.bin/pi" ] || fail "no Pi under $harness"
+node="$(node -p process.execPath)"
 mkdir -p "$agent_dir"
 cwd="$(pwd -P)"
 [ "$cwd" -ef . ] || fail "the working directory has a name this script cannot handle"
@@ -34,7 +62,7 @@ cwd="$(pwd -P)"
 args=(
   # A separate process namespace hides the host's processes, their arguments and environments.
   --die-with-parent --unshare-pid --unshare-ipc --unshare-uts
-  --proc /proc --dev /dev --tmpfs /tmp --tmpfs /run
+  --proc /proc --dev /dev --tmpfs /tmp --tmpfs /tmp/work --tmpfs /run --dir /run/pi-cache --dir /tmp/pi-output
   --ro-bind /usr /usr --ro-bind /etc /etc
   --ro-bind-try /run/systemd/resolve /run/systemd/resolve
   # The home directory starts empty; only what follows is put back.
@@ -58,12 +86,18 @@ if [ -f "$workspace/agent.yaml" ] &&
   work="$cwd"
   mkdir -p "$workspace/.state"
   args+=(--ro-bind "$workspace" "$workspace" --bind "$workspace/.state" "$workspace/.state")
+  [[ ! -L "$workspace/.git" && ! -L "$workspace/.state" ]] || fail "unexpected metadata symlink"
+  [ ! -d "$workspace/.git" ] || args+=(--bind "$workspace/.git" "$workspace/.git")
   writable=("$workspace/shared")
   [ "$cwd" = "$workspace" ] || writable+=("$cwd")
   # Each existing entry is mounted by itself. The directory that holds them stays read-only, so
-  # no entry can be replaced and no new name can appear beside them.
+  # no entry can be replaced and no new name can appear beside them. The instructions Pi reads
+  # at the start of a session and the secret stores stay the owner's: one of the secrets names
+  # where notifications go.
   for dir in "${writable[@]}"; do
+    [ ! -L "$dir" ] || fail "$dir must not be a symbolic link"
     for entry in "$dir"/*; do
+      case "${entry##*/}" in AGENTS.md | CLAUDE.md | secrets) continue ;; esac
       if [ ! -L "$entry" ] && { [ -f "$entry" ] || [ -d "$entry" ]; }; then
         args+=(--bind "$entry" "$entry")
       fi
@@ -103,11 +137,14 @@ done
 pi_args+=("${@:${#pi_args[@]}+1}")
 
 # The host application's environment can hold credentials; only named variables pass.
-args+=(--clearenv --setenv PATH "$(dirname "$node"):/usr/local/bin:/usr/bin")
+args+=(--clearenv --setenv PERSONAL_AGENT_OUTER 1 --setenv JITI_FS_CACHE /run/pi-cache --setenv TMPDIR /tmp/pi-output --setenv PATH "$(dirname "$node"):/usr/local/bin:/usr/bin")
 for name in HOME USER LOGNAME LANG LC_ALL LC_CTYPE TZ TERM XDG_CONFIG_HOME \
   PI_CODING_AGENT_DIR T3_MCP_URL T3_MCP_BEARER_TOKEN T3_PI_RUNTIME_MODE \
   T3_PI_MCP_EXTENSION_PATH T3CODE_THREAD_ID PERSONAL_AGENT_WORKSPACE PERSONAL_AGENT_CURL; do
   [ -n "${!name+set}" ] && args+=(--setenv "$name" "${!name}")
 done
 
-exec bwrap "${args[@]}" --chdir "$work" -- "$harness/node_modules/.bin/pi" "${pi_args[@]}"
+if [ "$work" != /tmp ]; then
+  args+=(--setenv PERSONAL_AGENT_WORKSPACE "$workspace" --setenv PERSONAL_AGENT_SESSION_ROOT "$workspace")
+fi
+exec bwrap "${args[@]}" --chdir "$work" -- "$harness/node_modules/.bin/pi" -e "$harness/pi/gate.ts" "${pi_args[@]}"

@@ -16,11 +16,11 @@ Node runs the TypeScript sources directly, with no build step. That limits the s
 
 ## Trust boundary
 
-Three pieces constrain the agents. `pi/sandboxed-pi` starts Pi inside a sandbox and decides what an agent can see. The Pi gate extension judges what leaves that sandbox. `vault/` holds the secrets that need a code from the owner.
+Pi and its extensions run in the outer sandbox with the host connection, agent credentials and writable workspace Git metadata. Model shell and file tools run in a nested sandbox with a private process namespace, no network, hidden credentials and read-only Git metadata and scheduler state. The gate audits tool calls and requests owner approval for operations outside its allowlist. The vault holds secrets that need a code from the owner.
 
 The sandbox mounts this repository read-only, so the launcher and the gate run from the checkout. The vault is installed as a root-owned copy under its own system account and runs under `/usr/bin/node`; write it with Node built-ins only, since the Valibot rule above does not apply there.
 
-A change to any of the three gets a review from a different model than its author before the owner uses it.
+A change to the launcher, gate or vault gets a review from a different model than its author before the owner uses it.
 
 ## Commits
 
