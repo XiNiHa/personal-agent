@@ -12,7 +12,7 @@ Code, docs, prompts, and commit messages are in English.
 
 ## Stack
 
-Node runs the TypeScript sources directly, with no build step. That limits the syntax to what type stripping can erase, and imports name their `.ts` extension. Scripts shell out through zx. Run `pnpm typecheck` and `pnpm lint` after changing any `.ts` file.
+Node runs the TypeScript sources directly, with no build step. That limits the syntax to what type stripping can erase, and imports name their `.ts` extension. Scripts shell out through zx. Whatever arrives from outside the code (a file, command output, a network response) goes through a Valibot schema with `parse` from `tools/lib/parse.ts`. Run `pnpm typecheck`, `pnpm lint`, and `pnpm test` after changing any `.ts` file.
 
 ## Trust boundary
 

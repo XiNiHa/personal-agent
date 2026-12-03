@@ -1,4 +1,6 @@
 pnpm exec lint-staged
+pnpm run typecheck
+pnpm test
 
 if [ ! -f .personal-denylist ]; then
   echo "pre-commit: .personal-denylist is missing; create it with one personal string per line (an empty file is valid)" >&2

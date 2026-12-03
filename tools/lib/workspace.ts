@@ -1,0 +1,180 @@
+import { randomUUID } from "node:crypto";
+import { constants } from "node:fs";
+import { readFile, readdir, mkdir, open, rename, unlink } from "node:fs/promises";
+import { dirname, join, resolve } from "node:path";
+import { spawnSync } from "node:child_process";
+import * as v from "valibot";
+import { YAML } from "zx";
+import { parse } from "./parse.ts";
+import { reminders } from "./scheduler.ts";
+import type { Routine, Schedule, State } from "./scheduler.ts";
+
+export async function optionalFile(path: string) {
+  try {
+    return await readFile(path, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return "";
+    throw error;
+  }
+}
+export async function workspacePath(option?: string) {
+  const explicit = option ?? process.env.PERSONAL_AGENT_WORKSPACE;
+  if (explicit) return resolve(explicit);
+  let dir = process.cwd();
+  while (true) {
+    try {
+      await readFile(join(dir, "agent.yaml"));
+      return dir;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+    if (dir === dirname(dir)) throw new Error("Cannot find workspace with agent.yaml");
+    dir = dirname(dir);
+  }
+}
+const units = { m: 60_000, h: 3_600_000, d: 86_400_000 };
+const Duration = v.pipe(
+  v.string(),
+  v.regex(/^\d+[mhd]$/),
+  v.transform((text) => Number(text.slice(0, -1)) * units[text.at(-1) as keyof typeof units]),
+  v.safeInteger(),
+);
+const Time = v.pipe(v.string(), v.regex(/^([01]\d|2[0-3]):[0-5]\d$/));
+const Day = v.pipe(v.string(), v.regex(/^\d{4}-\d\d-\d\d$/));
+const PersonaName = v.pipe(
+  v.string(),
+  v.nonEmpty(),
+  v.check((name) => !name.includes("/") && name !== "." && name !== "..", "Invalid persona name"),
+);
+const Config = v.object({
+  timezone: v.string(),
+  personas: v.optional(v.nullable(v.record(PersonaName, v.unknown()))),
+});
+const Frontmatter = v.pipe(
+  v.object({
+    schedule: v.optional(Time),
+    every: v.optional(Duration),
+    days: v.optional(v.array(v.picklist(["mon", "tue", "wed", "thu", "fri", "sat", "sun"]))),
+    valid_for: v.optional(Duration),
+  }),
+  v.check(
+    (data) => (data.schedule === undefined) !== (data.every === undefined),
+    "Expected exactly one of schedule and every",
+  ),
+  v.check(
+    (data) => data.every === undefined || (data.days === undefined && data.valid_for === undefined),
+    "days and valid_for apply only to schedule routines",
+  ),
+);
+const Adjustments = v.array(
+  v.pipe(
+    v.object({
+      from: Day,
+      until: Day,
+      persona: v.optional(v.string()),
+      routine: v.optional(v.string()),
+      time: v.optional(Time),
+      skip: v.optional(v.literal(true)),
+    }),
+    v.check(
+      (entry) => (entry.time === undefined) !== (entry.skip === undefined),
+      "Expected exactly one of time and skip",
+    ),
+  ),
+);
+const Progress = v.object({ occurrence: v.string(), at: v.number() });
+const StateFile = v.record(
+  v.string(),
+  v.object({
+    completed: v.optional(Progress),
+    attempt: v.optional(v.object({ ...Progress.entries, count: v.number() })),
+  }),
+);
+
+function routine(id: string, markdown: string): Routine {
+  const match = /^---\r?\n([\s\S]*?)^---\s*$/m.exec(markdown);
+  if (!match || match.index !== 0) throw new Error(`Missing frontmatter for ${id}`);
+  const data = parse(Frontmatter, YAML.parse(match[1]) ?? {}, `routine ${id}`);
+  if (data.every !== undefined) return { id, every: data.every };
+  return { id, schedule: data.schedule!, days: data.days, validFor: data.valid_for };
+}
+export async function load(root: string, only?: string): Promise<Schedule> {
+  const config = parse(
+    Config,
+    YAML.parse(await readFile(join(root, "agent.yaml"), "utf8")),
+    "agent.yaml",
+  );
+  const names = Object.keys(config.personas ?? {});
+  if (only !== undefined && !names.includes(only)) throw new Error(`Unknown persona: ${only}`);
+  const adjustments = parse(
+    Adjustments,
+    YAML.parse(await optionalFile(join(root, "shared/schedule-adjustments.yaml"))) ?? [],
+    "schedule adjustments",
+  );
+  const personas = await Promise.all(
+    names
+      .filter((n) => only === undefined || n === only)
+      .map(async (name) => {
+        const base = join(root, "personas", name);
+        const folder = join(base, "routines");
+        const files = await readdir(folder).catch((error) => {
+          if (error.code === "ENOENT") return [];
+          throw error;
+        });
+        const routines = await Promise.all(
+          files
+            .filter((f) => f.endsWith(".md"))
+            .toSorted()
+            .map(async (f) => routine(f.slice(0, -3), await readFile(join(folder, f), "utf8"))),
+        );
+        return { name, routines, reminders: reminders(await optionalFile(join(base, "tasks.md"))) };
+      }),
+  );
+  return { timezone: config.timezone, personas, adjustments };
+}
+export async function readState(root: string): Promise<State> {
+  const text = (await optionalFile(join(root, ".state/due.json"))).trim();
+  return parse(StateFile, JSON.parse(text || "{}"), "scheduler state");
+}
+export async function withStateLock(root: string, work: () => Promise<void>) {
+  const dir = join(root, ".state");
+  await mkdir(dir, { recursive: true });
+  // Sandboxed sessions write in this directory: a link left there must not be followed, and a
+  // pipe must not hold the open.
+  const lock = await open(
+    join(dir, "due.lock"),
+    constants.O_WRONLY |
+      constants.O_APPEND |
+      constants.O_CREAT |
+      constants.O_NOFOLLOW |
+      constants.O_NONBLOCK,
+    0o600,
+  );
+  try {
+    const result = spawnSync("flock", ["-x", "3"], {
+      stdio: ["ignore", "ignore", "inherit", lock.fd],
+    });
+    if (result.error || result.status !== 0)
+      throw result.error ?? new Error("Could not lock scheduler state");
+    await work();
+  } finally {
+    await lock.close();
+  }
+}
+export async function writeState(root: string, state: State) {
+  const path = join(root, ".state/due.json");
+  const temp = path + "." + randomUUID();
+  const file = await open(temp, "wx", 0o600);
+  try {
+    try {
+      await file.writeFile(JSON.stringify(state) + "\n");
+    } finally {
+      await file.close();
+    }
+    await rename(temp, path);
+  } finally {
+    await unlink(temp).catch((error) => {
+      if (error.code !== "ENOENT") throw error;
+    });
+  }
+}

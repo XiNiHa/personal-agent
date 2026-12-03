@@ -9,10 +9,12 @@
     "format": "oxfmt",
     "lint": "oxlint --deny-warnings",
     "typecheck": "tsc --noEmit",
+    "test": "node --test",
     "prepare": "husky"
   },
   "dependencies": {
     "@earendil-works/pi-coding-agent": "1.7.0",
+    "valibot": "1.5.0",
     "zx": "8.8.5"
   },
   "devDependencies": {
