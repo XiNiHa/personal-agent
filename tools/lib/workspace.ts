@@ -45,17 +45,25 @@ const Duration = v.pipe(
 );
 const Time = v.pipe(v.string(), v.regex(/^([01]\d|2[0-3]):[0-5]\d$/));
 const Day = v.pipe(v.string(), v.regex(/^\d{4}-\d\d-\d\d$/));
-const PersonaName = v.pipe(
+export const PersonaName = v.pipe(
   v.string(),
-  v.nonEmpty(),
-  v.check(
-    (name) => !name.includes("/") && ![".", "..", "shared"].includes(name),
-    "Invalid persona name",
-  ),
+  v.regex(/^[a-z0-9][a-z0-9-]*$/, "Invalid persona name"),
+  v.check((name) => name !== "shared", "Invalid persona name"),
 );
-const Config = v.object({
+export const Config = v.object({
   timezone: v.string(),
-  personas: v.optional(v.nullable(v.record(PersonaName, v.unknown()))),
+  personas: v.optional(
+    v.nullable(
+      v.custom<Record<string, unknown>>(
+        (value) =>
+          typeof value === "object" &&
+          value !== null &&
+          !Array.isArray(value) &&
+          Object.keys(value).every((name) => v.is(PersonaName, name)),
+        "Invalid persona map or persona name",
+      ),
+    ),
+  ),
   language: v.optional(v.string()),
   secrets: v.optional(v.object({ recipients: v.optional(v.array(v.string())) })),
 });
