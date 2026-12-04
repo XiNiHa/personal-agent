@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import * as v from "valibot";
 import { parse } from "../tools/lib/parse.ts";
 import { workspaceConfig } from "../tools/lib/workspace.ts";
-import { judgeInput, wakeId } from "./judge-input.ts";
+import { judgeInput, wakeId, type JudgeImage } from "./judge-input.ts";
 
 // See NOTICE for the policy's attribution.
 const policy = parse(
@@ -12,24 +12,35 @@ const policy = parse(
   "judge policy",
 );
 
+export class JudgeImageUnsupported extends Error {}
+
 export type Judge = (
   description: string,
   ctx: ExtensionContext,
   signal: AbortSignal,
+  image?: JudgeImage,
 ) => Promise<string>;
 export function modelJudge(root?: string): Judge {
-  return async (description, ctx, signal) => {
+  return async (description, ctx, signal, image) => {
     const name = root && (await workspaceConfig(root)).gate?.model;
     const split = name?.indexOf("/") ?? -1;
     const model = name
       ? ctx.modelRegistry.find(name.slice(0, split), name.slice(split + 1))
       : ctx.model;
     if (!model) throw new Error("Judge unavailable");
+    if (image && !model.input.includes("image"))
+      throw new JudgeImageUnsupported("Judge cannot review images");
     const response = await ctx.modelRegistry.complete(
       model,
       {
         systemPrompt: policy,
-        messages: [{ role: "user", content: description, timestamp: Date.now() }],
+        messages: [
+          {
+            role: "user",
+            content: image ? [{ type: "text", text: description }, image] : description,
+            timestamp: Date.now(),
+          },
+        ],
       },
       { signal },
     );
@@ -60,7 +71,13 @@ const verdict = v.strictObject({
 const attempts = 3;
 const reviewMs = 90_000;
 
-async function review(judge: Judge, input: string, ctx: ExtensionContext, deadline: number) {
+async function review(
+  judge: Judge,
+  input: string,
+  ctx: ExtensionContext,
+  deadline: number,
+  image?: JudgeImage,
+) {
   for (let i = 0; i < attempts; i++) {
     const remaining = deadline - Date.now();
     if (remaining <= 0) break;
@@ -76,7 +93,9 @@ async function review(judge: Judge, input: string, ctx: ExtensionContext, deadli
           Math.min(reviewMs / attempts, remaining),
         );
       });
-      const text = (await Promise.race([timeout, judge(input, ctx, controller.signal)])).trim();
+      const text = (
+        await Promise.race([timeout, judge(input, ctx, controller.signal, image)])
+      ).trim();
       const fenced = /^```(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n```$/i.exec(text);
       const answer = parse(verdict, JSON.parse(fenced?.[1] ?? text), "judge verdict");
       const risk = answer.risk_level ?? (answer.outcome === "allow" ? "low" : "high");
@@ -87,7 +106,8 @@ async function review(judge: Judge, input: string, ctx: ExtensionContext, deadli
       if (answer.outcome === "deny" && !reason) throw new Error("Incomplete verdict");
       if (risk === "critical" && answer.outcome === "allow") throw new Error("Conflicting verdict");
       if (Date.now() < deadline) return { outcome: answer.outcome, risk, reason };
-    } catch {
+    } catch (error) {
+      if (error instanceof JudgeImageUnsupported) throw error;
       // Retry malformed answers and transport failures within the same deadline.
     } finally {
       clearTimeout(timer);
@@ -119,6 +139,7 @@ export function judgeSession(judge: Judge, root?: string, persona?: string) {
       call: Record<string, unknown>,
       ctx: ExtensionContext,
       pkg?: string,
+      image?: JudgeImage,
     ): Promise<Rule> {
       const deadline = Date.now() + reviewMs;
       const description = JSON.stringify(call, null, 2);
@@ -135,7 +156,7 @@ export function judgeSession(judge: Judge, root?: string, persona?: string) {
         );
         if (input === undefined) failure += " (input exceeds judge limit)";
         else {
-          const answer = await review(judge, input, ctx, deadline);
+          const answer = await review(judge, input, ctx, deadline, image);
           if (answer?.outcome === "allow")
             return ["allow", "Tool judge allowed", undefined, undefined, "allow"];
           if (answer)
@@ -147,7 +168,8 @@ export function judgeSession(judge: Judge, root?: string, persona?: string) {
               "deny",
             ];
         }
-      } catch {
+      } catch (error) {
+        if (error instanceof JudgeImageUnsupported) return ["ask", error.message, description];
         // Unreadable rules or session context require an owner decision.
       }
       return ["ask", failure, description, undefined, "failed"];

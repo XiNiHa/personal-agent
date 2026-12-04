@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import type { ExtensionContext, ToolResultEvent } from "@earendil-works/pi-coding-agent";
-import { judgeSession } from "./judge.ts";
+import { JudgeImageUnsupported, judgeSession } from "./judge.ts";
 import { deviceBinding, phoneSession } from "./phone.ts";
 
 async function fixture(t: TestContext) {
@@ -91,8 +91,20 @@ test("phone decisions, filtered frames, one-call permissions and shutdown", asyn
     await writeFile(join(root, dir, pkg + ".md"), dir);
   }
   const judged: string[] = [];
+  const png = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAIklEQVR4nO3BAQ0AAADCoPdPbQ8HFAAAAAAAAAAAAAAA8G4wQAABiwCo9wAAAABJRU5ErkJggg==",
+    "base64",
+  );
+  let pixels = Buffer.from("pixels"),
+    label = "Send",
+    acceptsImages = true;
   const judge = judgeSession(
-    async (input) => {
+    async (input, _ctx, _signal, image) => {
+      if (image) {
+        assert.equal(image.mimeType, "image/png");
+        assert.notEqual(image.data, png.toString("base64"));
+        if (!acceptsImages) throw new JudgeImageUnsupported("Judge cannot review images");
+      } else assert.equal(JSON.parse(input).call.arguments.screen, undefined);
       judged.push(input);
       return '{"outcome":"allow"}';
     },
@@ -110,7 +122,7 @@ test("phone decisions, filtered frames, one-call permissions and shutdown", asyn
     async (_target, args) => {
       calls.push(args);
       if (args[0] === "appstate") return front;
-      if (args[0] === "screenshot") await writeFile(args[1], "pixels");
+      if (args[0] === "screenshot") await writeFile(args[1], pixels);
       if (args[0] === "snapshot") {
         const source = front.package;
         if (switchOnSnapshot) front = { ...front, package: other };
@@ -125,7 +137,7 @@ test("phone decisions, filtered frames, one-call permissions and shutdown", asyn
               bundleId: source,
               ref: "e1",
               kind: "button",
-              label: "Send",
+              label,
               text: "Send",
               value: "Message",
               contentDescription: "Submit",
@@ -255,6 +267,36 @@ test("phone decisions, filtered frames, one-call permissions and shutdown", asyn
   assert.ok(calls.some((args) => args.join(" ") === "type -- --help"));
   assert.equal((await decide("press", { ref: "@e3~s3" })).rule[0], "block");
   assert.equal((await decide("press", { x: 1, y: 1 })).rule[0], "ask");
+  const point = { x: 32, y: 32 };
+  pixels = png;
+  const press = await execute("press", point);
+  assert.ok(press.content.every((part) => part.type === "text"));
+  assert.deepEqual(JSON.parse(judged.at(-1)!).call.arguments, {
+    action: "press",
+    ...point,
+    screen: { width: 64, height: 64 },
+  });
+  acceptsImages = false;
+  assert.deepEqual((await decide("longpress", point)).rule.slice(0, 2), [
+    "ask",
+    "Judge cannot review images",
+  ]);
+  acceptsImages = true;
+  for (const change of ["text", "activity"]) {
+    const held = await decide("longpress", point);
+    assert.equal(held.rule[0], "allow");
+    held.approve!("held");
+    const offset = calls.length;
+    if (change === "text") label = "Changed";
+    else front = { ...front, activity: ".Changed" };
+    await assert.rejects(
+      session.execute("held", { device: "work", action: "longpress", ...point }),
+      /new screenshot/,
+    );
+    assert.ok(!calls.slice(offset).some((args) => args[0] === "longpress"));
+    label = "Send";
+    front = { ...front, activity: pkg + ".Chat" };
+  }
   const count = judged.length;
   for (const [action, fields] of [
     ["read", {}],
@@ -273,6 +315,9 @@ test("phone decisions, filtered frames, one-call permissions and shutdown", asyn
     { type: "text", text: "Foreground app: " + other },
   ]);
   switchOnSnapshot = false;
+  const start = calls.length;
+  assert.equal((await decide("press", point)).rule[0], "ask");
+  assert.deepEqual(calls.slice(start), [["appstate"]]);
   for (const [action, fields] of [
     ["read", {}],
     ["screenshot", {}],

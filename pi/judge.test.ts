@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import gate from "./gate.ts";
 import { judgeInput, transcript } from "./judge-input.ts";
-import { judgeSession } from "./judge.ts";
+import { JudgeImageUnsupported, modelJudge, judgeSession } from "./judge.ts";
 
 const message = (role: string, content: unknown, toolName?: string) => ({
   type: "message",
@@ -261,4 +261,23 @@ test("due belongs to the scheduler-initiated run and its first successful answer
   assert.equal(session.beginDue(context), undefined);
   await session.decide({}, context);
   assert.equal(due, null);
+});
+
+test("model judge sends a marked image only to a model accepting images", async (t) => {
+  const image = { type: "image", mimeType: "image/png", data: "pixels" } as const;
+  const inputs = ["text", "image"];
+  const complete = t.mock.fn((_model: unknown, prompt: { messages: { content: unknown }[] }) => {
+    assert.deepEqual(prompt.messages[0].content, [{ type: "text", text: "review" }, image]);
+    return { stopReason: "stop", content: [{ type: "text", text: allow }] };
+  });
+  const context = {
+    model: { input: inputs },
+    modelRegistry: { complete },
+  } as unknown as ExtensionContext;
+  const judge = modelJudge(),
+    signal = new AbortController().signal;
+  assert.equal(await judge("review", context, signal, image), allow);
+  inputs.pop();
+  await assert.rejects(judge("review", context, signal, image), JudgeImageUnsupported);
+  assert.equal(complete.mock.callCount(), 1);
 });

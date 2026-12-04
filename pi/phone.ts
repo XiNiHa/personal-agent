@@ -5,13 +5,14 @@ import type {
   ToolResultEvent,
 } from "@earendil-works/pi-coding-agent";
 import { execFile } from "node:child_process";
-import { mkdtemp, readFile, realpath, rm } from "node:fs/promises";
+import { mkdtemp, readFile, realpath, rm, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import * as v from "valibot";
 import { parse } from "../tools/lib/parse.ts";
 import { PackageName, type personaDevices } from "../tools/lib/workspace.ts";
+import { markPoint, maxPngBytes } from "./png-mark.ts";
 import { appRules } from "./judge-input.ts";
 import type { judgeSession, Rule } from "./judge.ts";
 
@@ -201,7 +202,7 @@ const snapshot = v.object({
     }),
   ),
 });
-function frame(raw: unknown, pkg: string) {
+function frame(raw: unknown, pkg: string, includeGeneration = true) {
   if (!v.is(snapshot, raw)) throw new PhoneError("Invalid phone screen.");
   const { nodes, refsGeneration } = parse(snapshot, raw, "phone screen");
   const refs = new Map<string, string>();
@@ -241,7 +242,9 @@ function frame(raw: unknown, pkg: string) {
       continue;
     let key = n.ref?.replace(/^@?/, "@");
     if (key && !v.is(ref, key)) key = undefined;
-    if (key && !key.includes("~") && refsGeneration !== undefined) key += "~s" + refsGeneration;
+    if (!includeGeneration) key = key?.split("~")[0];
+    else if (key && !key.includes("~") && refsGeneration !== undefined)
+      key += "~s" + refsGeneration;
     const body = [
       "[" + (n.kind ?? "element") + "]",
       ...words.map((w) => JSON.stringify(w)),
@@ -289,6 +292,7 @@ type Content =
   | { type: "text"; text: string }
   | { type: "image"; data: string; mimeType: "image/png" };
 const text = (value: string): Content => ({ type: "text", text: value });
+const changed = () => new PhoneError("Phone screen changed. Take a new screenshot and try again.");
 function same(a: App, b: App) {
   return a.package === b.package && a.activity === b.activity;
 }
@@ -318,6 +322,19 @@ export function phoneSession(
     );
     return { package: pkg, activity };
   };
+  async function screenshot(d: Bound, limit?: number) {
+    const dir = await mkdtemp(join(temp, "shot-"));
+    try {
+      const file = join(dir, "screen.png");
+      await run(d.target, ["screenshot", file]);
+      if (limit && (await stat(file)).size > limit) throw new PhoneError("Screenshot too large.");
+      return await readFile(file);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+  const snapshotText = async (d: Bound, app: App) =>
+    frame(await run(d.target, ["snapshot"]), app.package, false).text;
   const permits = new Map<string, { args: string; execute: () => Promise<Content[]> }>();
   const opens = new Map<string, string>();
   function hostDecision(tool: string, args: unknown): Rule | undefined {
@@ -432,13 +449,28 @@ export function phoneSession(
       };
       const unlisted = app && !listed(app, grant.apps);
       let rule: Rule;
-      if (unlisted || "x" in a)
-        rule = [
-          "ask",
-          unlisted ? "Unlisted phone screen" : "Phone coordinates need approval",
-          JSON.stringify(call, null, 2),
-        ];
-      else if (a.action === "url") rule = await judge.decide(call, ctx, a.app);
+      let capturedText: string | undefined;
+      if (unlisted) rule = ["ask", "Unlisted phone screen", JSON.stringify(call, null, 2)];
+      else if (app && "x" in a) {
+        capturedText = await snapshotText(d, app);
+        if (!same(app, await state(d))) throw changed();
+        let marked;
+        try {
+          marked = markPoint(await screenshot(d, maxPngBytes), a.x, a.y);
+        } catch {
+          // The owner can decide when the screenshot is unavailable or unsupported.
+        }
+        if (!same(app, await state(d))) throw changed();
+        if (marked) {
+          const { width, height, png } = marked;
+          rule = await judge.decide(
+            { ...call, arguments: { ...fields, screen: { width, height } } },
+            ctx,
+            app.package,
+            { type: "image", mimeType: "image/png", data: png.toString("base64") },
+          );
+        } else rule = ["ask", "Cannot mark phone screenshot", JSON.stringify(call, null, 2)];
+      } else if (a.action === "url") rule = await judge.decide(call, ctx, a.app);
       else if (app && ["press", "longpress", "fill", "type"].includes(a.action))
         rule = await judge.decide(call, ctx, app.package);
       else rule = ["allow", "Granted phone action"];
@@ -449,7 +481,18 @@ export function phoneSession(
         d.pending = finished.promise;
         d.last = Date.now();
         try {
-          if ((app && !same(app, await state(d))) || ("ref" in a && screen !== d.screen))
+          if (
+            capturedText !== undefined &&
+            app &&
+            (!same(app, await state(d)) ||
+              capturedText !== (await snapshotText(d, app)) ||
+              !same(app, await state(d)))
+          )
+            throw changed();
+          if (
+            (capturedText === undefined && app && !same(app, await state(d))) ||
+            ("ref" in a && screen !== d.screen)
+          )
             throw new PhoneError("Phone screen changed. Read the screen first.");
           d.screen = undefined;
           if (a.action !== "read" && a.action !== "screenshot") await run(d.target, actionArgs(a));
@@ -462,20 +505,10 @@ export function phoneSession(
           if (!visible(before)) return hidden(before);
           let image: Content | undefined;
           if (a.action === "screenshot") {
-            const dir = await mkdtemp(join(temp, "shot-"));
-            try {
-              const file = join(dir, "screen.png");
-              await run(d.target, ["screenshot", file]);
-              const after = await state(d);
-              if (!same(before, after)) return hidden(after);
-              image = {
-                type: "image",
-                mimeType: "image/png",
-                data: (await readFile(file)).toString("base64"),
-              };
-            } finally {
-              await rm(dir, { recursive: true, force: true });
-            }
+            const bytes = await screenshot(d);
+            const after = await state(d);
+            if (!same(before, after)) return hidden(after);
+            image = { type: "image", mimeType: "image/png", data: bytes.toString("base64") };
           }
           const snapshotData = await run(d.target, ["snapshot"]);
           const after = await state(d);
@@ -518,7 +551,7 @@ export function registerPhone(
     name: "phone",
     label: "Phone",
     description: [
-      "Use an app on a phone the owner set up for you. Open the phone first with the host's `device_open`, giving its device id from the list below. Then start with `open` and one of that phone's apps. Every action answers with the screen as it is afterwards, one element per line; `press`, `longpress` and `fill` take the ref at the start of a line of the latest screen. `url` hands a link to one of the apps. `read` shows the screen again and `screenshot` adds a picture of it. You see and touch only the listed apps and screens: from anywhere else, use `back` or `home`, or ask the owner. Pressing at `x` and `y` needs the owner each time. A phone turns itself off after ten minutes without use.",
+      "Use an app on a phone the owner set up for you. Open the phone first with the host's `device_open`, giving its device id from the list below. Then start with `open` and one of that phone's apps. Every action answers with the screen as it is afterwards, one element per line; `press`, `longpress` and `fill` take the ref at the start of a line of the latest screen. `url` hands a link to one of the apps. `read` shows the screen again and `screenshot` adds a picture of it. You see and touch only the listed apps and screens: from anywhere else, use `back` or `home`, or ask the owner. Press at `x` and `y` only for something the screen text does not list; take a `screenshot` first to find it. A phone turns itself off after ten minutes without use.",
       ...[...grants].map(
         ([name, grant]) => `- ${name} (device id ${grant.id}): ${grant.apps.join(", ")}`,
       ),

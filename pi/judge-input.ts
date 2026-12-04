@@ -6,6 +6,8 @@ import { parse } from "../tools/lib/parse.ts";
 
 import { PackageName } from "../tools/lib/workspace.ts";
 
+export type JudgeImage = { type: "image"; data: string; mimeType: "image/png" };
+
 const limits = {
   message: 8_000,
   tool: 2_000,
