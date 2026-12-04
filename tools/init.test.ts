@@ -140,7 +140,7 @@ test("device grants validate identifiers, resolve defaults and require a defined
       join(root, "agent.yaml"),
       JSON.stringify({
         timezone: "UTC",
-        devices: { handset: null, second: { id: id ?? "tablet" } },
+        devices: { handset: null, second: { id: id ?? "tablet", ask: true } },
         personas: { worker: { devices: { [name]: { apps: [app] } } } },
       }),
     );
@@ -149,12 +149,14 @@ test("device grants validate identifiers, resolve defaults and require a defined
   const pkg = "com.example.chat";
   assert.deepEqual(personaDevices(await config("handset", pkg), "worker").get("handset"), {
     id: "handset",
+    ask: false,
     apps: [pkg],
   });
-  assert.equal(
-    personaDevices(await config("second", pkg + "/.Chat"), "worker").get("second")?.id,
-    "tablet",
-  );
+  assert.deepEqual(personaDevices(await config("second", pkg + "/.Chat"), "worker").get("second"), {
+    id: "tablet",
+    apps: [pkg + "/.Chat"],
+    ask: true,
+  });
   for (const [name, app, id] of [
     ["unknown", pkg],
     ["../x", pkg],

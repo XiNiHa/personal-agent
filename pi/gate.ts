@@ -329,7 +329,7 @@ export default function gate(
             : tool
               ? await current.browser.decide(tool, args, ctx)
               : (phoneRule ??
-                current.phone?.hostDecision(hostTool, args) ??
+                current.phone?.hostDecision(hostTool, args, current.approver.scheduled(ctx)) ??
                 decide(
                   name,
                   args,
@@ -433,7 +433,7 @@ export default function gate(
     }
     approvePhone?.(event.toolCallId);
     if (
-      decision === "allowed" &&
+      (decision === "allowed" || decision === "approved") &&
       hostPrefix.test(event.toolName) &&
       event.toolName.replace(hostPrefix, "") === "device_open"
     )

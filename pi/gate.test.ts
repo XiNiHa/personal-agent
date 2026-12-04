@@ -915,6 +915,7 @@ test("only a persona with a device grant activates phone and auto-allows its hos
         }),
     );
     const ctx = {
+      sessionManager: { getBranch: () => [] },
       hasUI: false,
       isIdle() {
         throw new Error("Session replaced");
@@ -961,7 +962,7 @@ test("only a persona with a device grant activates phone and auto-allows its hos
           { toolName: "phone", toolCallId: "read", input: { device: "handset", action: "read" } },
           ctx,
         );
-      assert.match(phone.description, /when your turn ends/);
+      assert.match(phone.description, /When your turn ends/);
       assert.match(phone.description, /device_list/);
       const serial = { deviceId: "serial" };
       const list = (value: string, isError = false) =>
@@ -1047,6 +1048,36 @@ test("only a persona with a device grant activates phone and auto-allows its hos
       assert.equal(closeAttempts, 2);
       await handlers.get("session_shutdown")!({}, idleCtx);
       assert.equal(closeAttempts, 3);
+      await writeFile(
+        join(root, "agent.yaml"),
+        JSON.stringify({ ...cfg, devices: { handset: { ask: true } } }),
+      );
+      await handlers.get("session_start")!({}, ctx);
+      const owned = registered.findLast((tool) => tool.name === "phone")!;
+      assert.match(owned.description, /turn on wireless debugging/);
+      assert.ok(
+        owned.description.endsWith(
+          "- handset (device id handset, the owner's own phone): com.example.chat",
+        ),
+      );
+      assert.equal((await invoke("device_open", { deviceId: "handset" }))?.block, true);
+      assert.equal(
+        await handlers.get("tool_call")!(
+          {
+            toolName: "mcp__t3-code__device_open",
+            toolCallId: "call",
+            input: { deviceId: "handset" },
+          },
+          { ...ctx, hasUI: true, ui: { confirm: async () => true } },
+        ),
+        undefined,
+      );
+      await observe({ ...result, device: { ...result.device, physical: true } });
+      assert.deepEqual(await close(), {
+        block: true,
+        reason:
+          "The owner's own phone is not turned off. The tool lets go of it when your turn ends.",
+      });
       await writeFile(join(root, "agent.yaml"), JSON.stringify(cfg));
     }
     await handlers.get("session_shutdown")!({}, ctx);

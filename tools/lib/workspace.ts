@@ -75,7 +75,10 @@ const PersonaConfig = v.nullable(
 export const Config = v.pipe(
   v.object({
     devices: v.optional(
-      v.record(DeviceName, v.nullable(v.strictObject({ id: v.optional(DeviceName) }))),
+      v.record(
+        DeviceName,
+        v.nullable(v.strictObject({ id: v.optional(DeviceName), ask: v.optional(v.boolean()) })),
+      ),
     ),
     timezone: v.string(),
     personas: v.optional(
@@ -120,7 +123,11 @@ export function personaDevices(config: WorkspaceConfig, persona: string) {
   return new Map(
     Object.entries(config.personas?.[persona]?.devices ?? {}).map(([name, grant]) => [
       name,
-      { id: config.devices?.[name]?.id ?? name, apps: grant.apps },
+      {
+        id: config.devices?.[name]?.id ?? name,
+        apps: grant.apps,
+        ask: config.devices?.[name]?.ask === true,
+      },
     ]),
   );
 }

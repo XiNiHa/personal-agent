@@ -42,7 +42,11 @@ async function fixture(t: TestContext) {
 
 test("only the expected Android session, paths and exact target flags bind", async (t) => {
   const { root, entry, result, launcher } = await fixture(t);
-  assert.equal((await deviceBinding(result, "handset", root)).entry, entry);
+  assert.equal((await deviceBinding(result, "handset", false, root)).entry, entry);
+  const physical = { ...result, device: { ...result.device, physical: true } };
+  assert.equal((await deviceBinding(physical, "handset", true, root)).physical, true);
+  await assert.rejects(deviceBinding(physical, "handset", false, root), /Invalid device binding/);
+  await assert.rejects(deviceBinding(result, "handset", true, root), /Invalid device binding/);
   for (const mutate of [
     (r: typeof result) => {
       r.device.platform = "ios";
@@ -71,30 +75,31 @@ test("only the expected Android session, paths and exact target flags bind", asy
   ]) {
     const raw = structuredClone(result);
     mutate(raw);
-    await assert.rejects(deviceBinding(raw, "handset", root));
+    await assert.rejects(deviceBinding(raw, "handset", false, root));
   }
   await writeFile(
     launcher,
     'const entry = "/other/node_modules/agent-device/bin/agent-device.mjs";',
   );
-  await assert.rejects(deviceBinding(result, "handset", root));
+  await assert.rejects(deviceBinding(result, "handset", false, root));
 });
+
+const png = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAIklEQVR4nO3BAQ0AAADCoPdPbQ8HFAAAAAAAAAAAAAAA8G4wQAABiwCo9wAAAABJRU5ErkJggg==",
+  "base64",
+);
 
 test("phone decisions, filtered frames, one-call permissions and shutdown", async (t) => {
   const { root, result } = await fixture(t);
   const pkg = "com.example.chat",
     other = "com.example.other";
   let front = { platform: "android", package: pkg, activity: pkg + ".Chat" };
-  const grants = new Map([["work", { id: "handset", apps: [pkg, other + "/.Chat"] }]]);
+  const grants = new Map([["work", { id: "handset", ask: false, apps: [pkg, other + "/.Chat"] }]]);
   for (const dir of ["apps", "personas/worker/apps"]) {
     await mkdir(join(root, dir), { recursive: true });
     await writeFile(join(root, dir, pkg + ".md"), dir);
   }
   const judged: string[] = [];
-  const png = Buffer.from(
-    "iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAIklEQVR4nO3BAQ0AAADCoPdPbQ8HFAAAAAAAAAAAAAAA8G4wQAABiwCo9wAAAABJRU5ErkJggg==",
-    "base64",
-  );
   let pixels = Buffer.from("pixels"),
     label = "Send",
     acceptsImages = true;
@@ -174,7 +179,7 @@ test("phone decisions, filtered frames, one-call permissions and shutdown", asyn
         };
       }
     },
-    (raw, id) => deviceBinding(raw, id, root),
+    (raw, id, ask) => deviceBinding(raw, id, ask, root),
     root,
   );
   const decide = (action: string, fields = {}) =>
@@ -375,7 +380,7 @@ test("idle and session shutdown wait for every device after a failure", async (t
     const release = Promise.withResolvers<void>();
     const started = Promise.withResolvers<void>();
     const calls: string[] = [];
-    const grants = new Map(["first", "second"].map((id) => [id, { id, apps: [] }]));
+    const grants = new Map(["first", "second"].map((id) => [id, { id, apps: [], ask: false }]));
     const session = phoneSession(
       grants,
       "",
@@ -389,6 +394,7 @@ test("idle and session shutdown wait for every device after a failure", async (t
         await release.promise;
       },
       async (_raw, id) => ({
+        physical: false,
         serial: id,
         entry: "",
         targetArgs: [
@@ -426,4 +432,242 @@ test("idle and session shutdown wait for every device after a failure", async (t
       undefined,
     );
   }
+});
+
+test("owner's phone approvals, session handoff, keyboard restoration and release", async (t) => {
+  const { root, result } = await fixture(t);
+  const pkg = "com.example.editor";
+  const launcher = "com.example.launcher";
+  const helper = "com.callstack.agentdevice.snapshothelper";
+  const close = ["close", helper];
+  const realKeyboard = ["open", launcher, "--no-test-ime"];
+  const testKeyboard = ["open", launcher, "--test-ime"];
+  let front = { platform: "android", package: pkg, activity: ".Editor" };
+  let testIme = false,
+    empty = false,
+    warn = false,
+    ambiguous = false,
+    switchScreen = false;
+  let holder: string | undefined;
+  let refuse = false;
+  let openError: Error | undefined;
+  let unreachable = false;
+  let judged = 0;
+  const calls: string[][] = [];
+  const session = phoneSession(
+    new Map([["work", { id: "handset", ask: true, apps: [pkg, launcher] }]]),
+    root,
+    "worker",
+    judgeSession(
+      async () => {
+        judged++;
+        return '{"outcome":"allow"}';
+      },
+      root,
+      "worker",
+    ),
+    async (target, args) => {
+      calls.push([target.targetArgs[7], ...args]);
+      if (unreachable) throw new Error("Disconnected");
+      if (args[0] === "appstate") return front;
+      if (holder) {
+        if (target.targetArgs[7] !== holder) throw new DeviceInUse("busy", holder);
+        assert.deepEqual(args, close);
+        if (refuse) throw new Error("busy");
+        holder = undefined;
+        return;
+      }
+      if (args[0] === "screenshot") await writeFile(args[1], png);
+      if (args[0] === "close") {
+        if (testIme && warn) throw new Error("close failed");
+        testIme = false;
+      }
+      if (args[0] === "open") {
+        if (openError) throw openError;
+        testIme = args.includes("--test-ime");
+        if (testIme && switchScreen) front = { ...front, activity: ".Other" };
+      }
+      if (args[0] === "snapshot") {
+        const node = { bundleId: pkg, editable: true, focused: true, ref: testIme ? "e8" : "e3" };
+        return {
+          refsGeneration: testIme ? 4 : 1,
+          nodes: empty ? [] : ambiguous && testIme ? [node, { ...node, ref: "e9" }] : [node],
+        };
+      }
+    },
+    (raw, id, ask) => deviceBinding(raw, id, ask, root),
+    root,
+  );
+  const ctx = { sessionManager: { getBranch: () => [] } } as unknown as ExtensionContext;
+  const args = { deviceId: "handset" };
+  const observe = async () => {
+    session.opened("host", args);
+    await session.observe(
+      {
+        toolCallId: "host",
+        structuredContent: { ...result, device: { ...result.device, physical: true } },
+      } as unknown as ToolResultEvent,
+      "device_open",
+    );
+  };
+  const decide = (action: string, fields = {}) =>
+    session.decide({ device: "work", action, ...fields }, ctx);
+  const execute = async (action: string, fields = {}) => {
+    const decision = await decide(action, fields);
+    assert.notEqual(decision.rule[0], "block");
+    decision.approve!("call");
+    return session.execute("call", { device: "work", action, ...fields });
+  };
+  const actions = () =>
+    calls
+      .splice(0)
+      .map(([, ...command]) => command)
+      .filter(([cmd]) => !["appstate", "snapshot"].includes(cmd));
+  assert.deepEqual(session.hostDecision("device_open", args, false), [
+    "ask",
+    "Owner's own phone",
+    `Open the owner's own phone "work". The assistant will be able to use: ${pkg}, ${launcher}.`,
+  ]);
+  assert.deepEqual(session.hostDecision("device_open", args, true), [
+    "block",
+    "This is the owner's own phone. It cannot be opened in a scheduled run.",
+  ]);
+  assert.equal(session.hostDecision("device_close", { ...args, shutdown: true })?.[0], "block");
+  await observe();
+  for (const deviceId of ["handset", "serial"])
+    assert.equal(session.hostDecision("device_close", { deviceId, shutdown: true })?.[0], "block");
+  for (const action of ["type", "fill"]) {
+    const fields = action === "fill" ? { ref: "@e3~s1" } : {};
+    await assert.rejects(
+      execute(action, { ...fields, text: "" }),
+      /Open one of the phone's apps first/,
+    );
+  }
+  assert.deepEqual(calls, []);
+  await execute("open", { app: pkg });
+  await execute("url", { app: launcher, url: "example://editor" });
+  assert.deepEqual(actions(), [
+    ["open", pkg, "--no-test-ime"],
+    [...realKeyboard, "--", "example://editor"],
+  ]);
+  for (const action of ["screenshot", "press", "longpress"]) {
+    const fields = action === "screenshot" ? {} : { x: 1, y: 2 };
+    const count = judged;
+    const decision = await decide(action, fields);
+    assert.equal(decision.rule[0], "allow");
+    assert.equal(judged, count + Number(action !== "screenshot"));
+    if (action !== "screenshot") {
+      decision.approve!("held");
+      empty = true;
+      await assert.rejects(
+        session.execute("held", { device: "work", action, ...fields }),
+        /screen changed/,
+      );
+      empty = false;
+    }
+    assert.deepEqual(
+      actions().map(([cmd]) => cmd),
+      action === "screenshot" ? [] : ["screenshot"],
+    );
+    front = { ...front, package: "com.example.other" };
+    assert.deepEqual((await decide(action, fields)).rule.slice(0, 2), [
+      "ask",
+      "Unlisted phone screen",
+    ]);
+    front = { ...front, package: pkg };
+  }
+  const ref = "@e3~s1";
+  for (const action of ["fill", "type"]) {
+    const fields = action === "fill" ? { ref } : {};
+    for (const text of [" ~", "", "文"]) {
+      await execute(action, { ...fields, text });
+      assert.deepEqual(actions(), [
+        ...(action === "fill" ? [["press", "--settle", ref]] : []),
+        close,
+        testKeyboard,
+        action === "fill" ? ["fill", "--settle", "--", "@e8~s4", text] : ["type", "--", text],
+        close,
+        realKeyboard,
+      ]);
+    }
+  }
+  ambiguous = true;
+  await assert.rejects(execute("fill", { ref, text: "文" }), /Phone screen changed/);
+  assert.deepEqual(actions(), [
+    ["press", "--settle", ref],
+    close,
+    testKeyboard,
+    close,
+    realKeyboard,
+  ]);
+  switchScreen = true;
+  await assert.rejects(execute("type", { text: "文" }), /Phone screen changed/);
+  assert.deepEqual(actions(), [close, testKeyboard, close, realKeyboard]);
+  switchScreen = false;
+  warn = true;
+  await assert.rejects(execute("type", { text: "文" }), /keyboard may still be set/);
+  assert.deepEqual(actions(), [close, testKeyboard, ["type", "--", "文"], close]);
+  warn = false;
+  holder = "other-session";
+  await assert.rejects(execute("open", { app: launcher }), /Another session holds this phone/);
+  assert.deepEqual(actions(), [realKeyboard]);
+  await observe();
+  await assert.rejects(execute("type", { text: "" }), /Open one of the phone's apps first/);
+  const url = "example://editor";
+  const urlCommand = [...realKeyboard, "--", url];
+  await execute("url", { app: launcher, url });
+  assert.deepEqual(calls.slice(0, 3), [
+    ["session", ...urlCommand],
+    ["other-session", ...close],
+    ["session", ...urlCommand],
+  ]);
+  actions();
+  holder = "other-session";
+  await observe();
+  refuse = true;
+  await assert.rejects(
+    execute("open", { app: launcher }),
+    /Another session holds this phone and could not be released/,
+  );
+  assert.deepEqual(actions(), [realKeyboard, close]);
+  refuse = false;
+  for (openError of [new Error("Launch failed"), new DeviceInUse("busy again", "new-holder")]) {
+    await observe();
+    holder = "other-session";
+    await assert.rejects(
+      execute("open", { app: launcher }),
+      openError instanceof DeviceInUse
+        ? /Another session holds this phone/
+        : (error) => error === openError,
+    );
+    assert.deepEqual(actions(), [realKeyboard, close, realKeyboard]);
+  }
+  openError = undefined;
+  await execute("open", { app: launcher });
+  assert.deepEqual(actions(), [realKeyboard]);
+  empty = true;
+  assert.deepEqual((await execute("read")).content, [
+    {
+      type: "text",
+      text:
+        "App: " +
+        pkg +
+        "\nNothing of this app is visible. The phone may be locked or something may be covering the app; ask the owner.",
+    },
+  ]);
+  assert.deepEqual((await execute("close")).content, [{ type: "text", text: "Closed." }]);
+  assert.deepEqual(actions(), [["home"], close]);
+  await assert.rejects(execute("type", { text: "" }), /Open one of the phone's apps first/);
+  front = { ...front, package: "com.example.other" };
+  await session.cleanup();
+  assert.deepEqual(actions(), [close]);
+  assert.equal((await decide("read")).rule[0], "block");
+  await observe();
+  unreachable = true;
+  await session.cleanup();
+  unreachable = false;
+  assert.deepEqual(calls.splice(0), [["session", "appstate"]]);
+  await session.cleanup();
+  assert.deepEqual(calls, []);
+  assert.equal((await decide("read")).rule[0], "block");
 });

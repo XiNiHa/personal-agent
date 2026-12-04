@@ -24,6 +24,7 @@ const openResult = v.object({
     id: word,
     name: v.string(),
     booted: v.literal(true),
+    physical: v.optional(v.boolean()),
   }),
   agentDevice: v.object({
     command: v.string(),
@@ -59,7 +60,7 @@ const listResult = v.object({
 const openArgs = v.strictObject(hostArgs);
 const closeArgs = v.strictObject({ ...hostArgs, shutdown: v.optional(v.boolean()) });
 
-export async function deviceBinding(raw: unknown, id: string, home = homedir()) {
+export async function deviceBinding(raw: unknown, id: string, ask: boolean, home = homedir()) {
   const {
     device,
     agentDevice: { session, targetArgs, command },
@@ -67,6 +68,7 @@ export async function deviceBinding(raw: unknown, id: string, home = homedir()) 
   const base = join(home, ".t3/userdata/device");
   const dir = join(base, "targets", session);
   if (
+    (device.physical === true) !== ask ||
     (id !== device.name && id !== device.id) ||
     device.id !== targetArgs[3] ||
     session !== targetArgs[7] ||
@@ -90,12 +92,21 @@ export async function deviceBinding(raw: unknown, id: string, home = homedir()) 
     (await realpath(entry)) !== entry
   )
     throw new PhoneError("Unexpected device entry");
-  return { entry, targetArgs, serial: device.id };
+  return { entry, targetArgs, serial: device.id, physical: ask };
 }
 const privateTemp = "/run/phone";
 type Target = Awaited<ReturnType<typeof deviceBinding>>;
 export class PhoneError extends Error {}
-export class DeviceInUse extends PhoneError {}
+export class DeviceInUse extends PhoneError {
+  holder?: string;
+  constructor(message: string, holder?: string, options?: ErrorOptions) {
+    super(message, options);
+    this.holder = holder;
+  }
+}
+const helper = "com.callstack.agentdevice.snapshothelper";
+const heldPhone =
+  "Another session holds this phone and could not be released. Ask the owner to check which conversation is using it.";
 class SessionMissing extends PhoneError {}
 async function cli(target: Target, args: string[]): Promise<unknown> {
   try {
@@ -117,7 +128,9 @@ async function cli(target: Target, args: string[]): Promise<unknown> {
     ).data;
   } catch (error) {
     if (v.is(v.object({ stdout: v.string() }), error)) {
-      const failure = v.object({ error: v.object({ code: v.string() }) });
+      const failure = v.object({
+        error: v.object({ code: v.string(), details: v.optional(v.unknown()) }),
+      });
       let decoded: unknown;
       try {
         decoded = JSON.parse(error.stdout);
@@ -126,15 +139,16 @@ async function cli(target: Target, args: string[]): Promise<unknown> {
       }
       if (v.is(failure, decoded)) {
         const {
-          error: { code },
+          error: { code, details },
         } = parse(failure, decoded, "device failure");
         if (code === "DEVICE_IN_USE")
           throw new DeviceInUse(
             "Another session holds this phone, most likely one that ended without releasing it. Turn it off with the host's `device_close`, giving its running id and `shutdown: true`, and open it again. A conversation that was still using it will have to open it again too.",
+            v.is(v.object({ session: word }), details) ? details.session : undefined,
             { cause: error },
           );
         if (code === "SESSION_NOT_FOUND")
-          throw new SessionMissing("No open device session.", { cause: error });
+          throw new SessionMissing("No open device session. Use `open` again.", { cause: error });
       }
     }
     throw new PhoneError("Device command failed. Read the screen or reopen the device.", {
@@ -173,12 +187,12 @@ const request = v.union([
   v.strictObject({ device, action: v.literal("wait"), ms: v.pipe(integer, v.maxValue(30_000)) }),
 ]);
 type Request = v.InferOutput<typeof request>;
-function actionArgs(a: Request) {
+function actionArgs(a: Request, physical: boolean) {
   switch (a.action) {
     case "open":
-      return ["open", a.app];
+      return ["open", a.app, ...(physical ? ["--no-test-ime"] : [])];
     case "url":
-      return ["open", a.app, "--", a.url];
+      return ["open", a.app, ...(physical ? ["--no-test-ime"] : []), "--", a.url];
     case "press":
     case "longpress":
       return [a.action, "--settle", ...("ref" in a ? [a.ref] : [String(a.x), String(a.y)])];
@@ -209,6 +223,7 @@ const snapshot = v.object({
       selected: v.optional(v.boolean()),
       enabled: v.optional(v.boolean()),
       editable: v.optional(v.boolean()),
+      focused: v.optional(v.boolean()),
       hittable: v.optional(v.boolean()),
       visibleToUser: v.optional(v.boolean()),
       ref: optionalText,
@@ -220,6 +235,16 @@ const snapshot = v.object({
     }),
   ),
 });
+function nodeRef(
+  raw: string | undefined,
+  generation: number | undefined,
+  includeGeneration = true,
+) {
+  const key = raw?.replace(/^@?/, "@");
+  if (!key || !v.is(ref, key)) return;
+  if (!includeGeneration) return key.split("~")[0];
+  return !key.includes("~") && generation !== undefined ? key + "~s" + generation : key;
+}
 function frame(raw: unknown, pkg: string, includeGeneration = true) {
   if (!v.is(snapshot, raw)) throw new PhoneError("Invalid phone screen.");
   const { nodes, refsGeneration } = parse(snapshot, raw, "phone screen");
@@ -258,11 +283,7 @@ function frame(raw: unknown, pkg: string, includeGeneration = true) {
       !(n.hittable && !hasHittableChild.has(n))
     )
       continue;
-    let key = n.ref?.replace(/^@?/, "@");
-    if (key && !v.is(ref, key)) key = undefined;
-    if (!includeGeneration) key = key?.split("~")[0];
-    else if (key && !key.includes("~") && refsGeneration !== undefined)
-      key += "~s" + refsGeneration;
+    const key = nodeRef(n.ref, refsGeneration, includeGeneration);
     const body = [
       "[" + (n.kind ?? "element") + "]",
       ...words.map((w) => JSON.stringify(w)),
@@ -276,6 +297,10 @@ function frame(raw: unknown, pkg: string, includeGeneration = true) {
     shown.set(n, { key, body, wordless: !words.length, descendants: "" });
   }
   const lines = ["App: " + pkg];
+  if (!shown.size)
+    lines.push(
+      "Nothing of this app is visible. The phone may be locked or something may be covering the app; ask the owner.",
+    );
   for (const [node, row] of shown) {
     let depth = 0;
     for (const ancestor of ancestors(node)) {
@@ -304,6 +329,8 @@ type Bound = {
   last: number;
   pending?: Promise<void>;
   detached?: boolean;
+  startAttempted?: boolean;
+  openedApp?: string;
   screen?: { app: App; refs: Map<string, string> };
 };
 type Content =
@@ -311,6 +338,7 @@ type Content =
   | { type: "image"; data: string; mimeType: "image/png" };
 const text = (value: string): Content => ({ type: "text", text: value });
 const changed = () => new PhoneError("Phone screen changed. Take a new screenshot and try again.");
+const screenChanged = () => new PhoneError("Phone screen changed. Read the screen first.");
 function same(a: App, b: App) {
   return a.package === b.package && a.activity === b.activity;
 }
@@ -326,10 +354,29 @@ export function phoneSession(
   root: string,
   persona: string,
   judge: ReturnType<typeof judgeSession>,
-  run = cli,
+  command = cli,
   bind = deviceBinding,
   temp = privateTemp,
 ) {
+  async function run(target: Target, args: string[], takeOver = false) {
+    try {
+      return await command(target, args);
+    } catch (error) {
+      if (!target.physical || !(error instanceof DeviceInUse)) throw error;
+      const targetArgs = [...target.targetArgs] as Target["targetArgs"];
+      if (takeOver && error.holder && error.holder !== targetArgs[7]) {
+        targetArgs[7] = error.holder;
+        try {
+          await command({ ...target, targetArgs }, ["close", helper]);
+        } catch (cause) {
+          if (!(cause instanceof SessionMissing))
+            throw new DeviceInUse(heldPhone, error.holder, { cause });
+        }
+        return run(target, args);
+      }
+      throw new DeviceInUse(heldPhone, error.holder, { cause: error });
+    }
+  }
   const devices = new Map<string, Bound>();
   const shown = new Set<string>();
   const state = async (d: Bound): Promise<App> => {
@@ -340,6 +387,53 @@ export function phoneSession(
     );
     return { package: pkg, activity };
   };
+  async function release(d: Bound, apps: string[]) {
+    try {
+      if (listed(await state(d), apps)) await run(d.target, ["home"]);
+      await run(d.target, ["close", helper]);
+    } catch (error) {
+      if (!(error instanceof SessionMissing)) throw error;
+    }
+    d.openedApp = undefined;
+  }
+  async function restoreKeyboard(d: Bound, openedApp: string) {
+    try {
+      await run(d.target, ["close", helper]);
+    } catch (error) {
+      if (!(error instanceof SessionMissing))
+        throw new PhoneError(
+          "The phone's keyboard may still be set to the test keyboard. Tell the owner to check the default keyboard in the phone's settings.",
+          { cause: error },
+        );
+    }
+    await run(d.target, ["open", openedApp, "--no-test-ime"]);
+  }
+  function requireOpenedApp(d: Bound) {
+    if (!d.openedApp) throw new PhoneError("Open one of the phone's apps first.");
+    return d.openedApp;
+  }
+  async function enterText(d: Bound, app: App, a: Extract<Request, { text: string }>) {
+    const openedApp = requireOpenedApp(d);
+    if (a.action === "fill") await run(d.target, ["press", "--settle", a.ref]);
+    await run(d.target, ["close", helper]);
+    try {
+      await run(d.target, ["open", openedApp, "--test-ime"]);
+      if (!same(app, await state(d))) throw screenChanged();
+      if (a.action === "fill") {
+        const { nodes, refsGeneration } = parse(
+          snapshot,
+          await run(d.target, ["snapshot"]),
+          "phone screen",
+        );
+        const focused = nodes.filter((n) => n.bundleId === app.package && n.editable && n.focused);
+        const key = nodeRef(focused[0]?.ref, refsGeneration);
+        if (focused.length !== 1 || !key || !same(app, await state(d))) throw screenChanged();
+        await run(d.target, actionArgs({ ...a, ref: key }, true));
+      } else await run(d.target, actionArgs(a, true));
+    } finally {
+      await restoreKeyboard(d, openedApp);
+    }
+  }
   async function screenshot(d: Bound, limit?: number) {
     const dir = await mkdtemp(join(temp, "shot-"));
     try {
@@ -387,17 +481,39 @@ export function phoneSession(
       };
     }
   }
-  function hostDecision(tool: string, args: unknown): Rule | undefined {
+  function hostDecision(tool: string, args: unknown, scheduled = false): Rule | undefined {
     if (tool === "device_list" && grantedIds.size && v.is(listArgs, args))
       return ["allow", "List granted Android devices"];
-    if (tool === "device_open" && grantedOpen(args)) return ["allow", "Granted Android device"];
-    if (
-      tool === "device_close" &&
-      v.is(closeArgs, args) &&
-      args.shutdown === true &&
-      [...devices.values()].some((d) => !d.detached && d.target.serial === args.deviceId)
-    )
-      return ["allow", "Bound Android device"];
+    if (tool === "device_open") {
+      const id = grantedOpen(args);
+      if (id) {
+        const owned = [...grants].filter(([, g]) => g.id === id && g.ask);
+        if (!owned.length) return ["allow", "Granted Android device"];
+        if (scheduled)
+          return [
+            "block",
+            "This is the owner's own phone. It cannot be opened in a scheduled run.",
+          ];
+        const apps = [...new Set(owned.flatMap(([, g]) => g.apps))];
+        return [
+          "ask",
+          "Owner's own phone",
+          `Open the owner's own phone "${owned[0][0]}". The assistant will be able to use: ${apps.join(", ")}.`,
+        ];
+      }
+    }
+    if (tool === "device_close" && v.is(closeArgs, args) && args.shutdown === true) {
+      if (
+        [...grants.values()].some((g) => g.ask && g.id === args.deviceId) ||
+        [...devices.values()].some((d) => d.target.physical && d.target.serial === args.deviceId)
+      )
+        return [
+          "block",
+          "The owner's own phone is not turned off. The tool lets go of it when your turn ends.",
+        ];
+      if ([...devices.values()].some((d) => !d.detached && d.target.serial === args.deviceId))
+        return ["allow", "Bound Android device"];
+    }
   }
   async function shutdown(name: string, d: Bound): Promise<void> {
     if (devices.get(name) !== d) return;
@@ -408,14 +524,21 @@ export function phoneSession(
     const finished = Promise.withResolvers<void>();
     d.pending = finished.promise;
     try {
-      try {
-        await run(d.target, ["close", "--shutdown"]);
-      } catch (error) {
-        if (!(error instanceof SessionMissing)) throw error;
-        await run(d.target, ["shutdown"]);
+      if (d.target.physical) {
+        const apps = [...devices]
+          .filter(([, bound]) => bound === d)
+          .flatMap(([alias]) => grants.get(alias)!.apps);
+        await release(d, apps);
+      } else {
+        try {
+          await run(d.target, ["close", "--shutdown"]);
+        } catch (error) {
+          if (!(error instanceof SessionMissing)) throw error;
+          await run(d.target, ["shutdown"]);
+        }
       }
     } catch (error) {
-      if (!(error instanceof DeviceInUse)) throw error;
+      if (!d.target.physical && !(error instanceof DeviceInUse)) throw error;
     } finally {
       d.pending = undefined;
       finished.resolve();
@@ -452,9 +575,10 @@ export function phoneSession(
           wrapper?.structuredContent ??
           event.structuredContent ??
           JSON.parse(event.content.find((p) => p.type === "text")?.text ?? "null");
-        const target = await bind(raw, id);
+        const ask = [...grants.values()].some((g) => g.id === id && g.ask);
+        const target = await bind(raw, id, ask);
         const bound = { target, last: Date.now() };
-        for (const [name, g] of grants) if (g.id === id) devices.set(name, bound);
+        for (const [name, g] of grants) if (g.id === id && g.ask === ask) devices.set(name, bound);
       } catch {
         // An invalid host result grants no device access.
       }
@@ -484,6 +608,7 @@ export function phoneSession(
       if ("app" in a && !grant.apps.includes(a.app))
         return { rule: ["block", "Choose a listed app."] };
       d.last = Date.now();
+      if (d.target.physical && "text" in a) requireOpenedApp(d);
       const free = ["open", "url", "close", "home", "back"].includes(a.action);
       const app = free ? undefined : await state(d);
       const screen = d.screen;
@@ -544,9 +669,17 @@ export function phoneSession(
             (capturedText === undefined && app && !same(app, await state(d))) ||
             ("ref" in a && screen !== d.screen)
           )
-            throw new PhoneError("Phone screen changed. Read the screen first.");
+            throw screenChanged();
           d.screen = undefined;
-          if (a.action !== "read" && a.action !== "screenshot") await run(d.target, actionArgs(a));
+          if (d.target.physical && a.action === "close") await release(d, grant.apps);
+          else if (d.target.physical && app && "text" in a) await enterText(d, app, a);
+          else if (d.target.physical && (a.action === "open" || a.action === "url")) {
+            const takeOver = !d.startAttempted;
+            d.startAttempted = true;
+            await run(d.target, actionArgs(a, true), takeOver);
+            d.openedApp = a.app;
+          } else if (a.action !== "read" && a.action !== "screenshot")
+            await run(d.target, actionArgs(a, d.target.physical));
           if (a.action === "close") return [text("Closed.")];
           const before = await state(d);
           const visible = (front: App) =>
@@ -602,9 +735,15 @@ export function registerPhone(
     name: "phone",
     label: "Phone",
     description: [
-      "Use an app on a phone the owner set up for you. Open the phone first with the host's `device_open`, giving its device id from the list below. Then start with `open` and one of that phone's apps. Every action answers with the screen as it is afterwards, one element per line; `press`, `longpress` and `fill` take the ref at the start of a line of the latest screen. `url` hands a link to one of the apps. `read` shows the screen again and `screenshot` adds a picture of it. You see and touch only the listed apps and screens: from anywhere else, use `back` or `home`, or ask the owner. Press at `x` and `y` only for something the screen text does not list; take a `screenshot` first to find it. A phone turns itself off when your turn ends, so open it again in a later turn. If the host answers that there is no such device, the phone is already on: call the host's `device_list` and open the id it shows for that phone.",
+      "Use an app on a phone the owner set up for you. Open the phone first with the host's `device_open`, giving its device id from the list below. Then start with `open` and one of that phone's apps. Every action answers with the screen as it is afterwards, one element per line; `press`, `longpress` and `fill` take the ref at the start of a line of the latest screen. `url` hands a link to one of the apps. `read` shows the screen again and `screenshot` adds a picture of it. You see and touch only the listed apps and screens: from anywhere else, use `back` or `home`, or ask the owner. Press at `x` and `y` only for something the screen text does not list; take a `screenshot` first to find it. When your turn ends the tool lets go of the phone, and an emulator also turns off, so open the phone again in a later turn. If the host answers that there is no such device, call the host's `device_list`: an emulator that is already on is listed under another id, and you open that one.",
+      ...([...grants.values()].some((g) => g.ask)
+        ? [
+            "\nA phone marked as the owner's own is the one they carry. The host lists it only while the owner has it connected, so when it is missing, ask them to turn on wireless debugging. Every `device_open` of it asks the owner, and a scheduled run cannot open it. It has to be unlocked. On it `close` leaves the app running and goes to the home screen.",
+          ]
+        : []),
       ...[...grants].map(
-        ([name, grant]) => `- ${name} (device id ${grant.id}): ${grant.apps.join(", ")}`,
+        ([name, grant]) =>
+          `- ${name} (device id ${grant.id}${grant.ask ? ", the owner's own phone" : ""}): ${grant.apps.join(", ")}`,
       ),
     ].join("\n"),
     parameters: {
