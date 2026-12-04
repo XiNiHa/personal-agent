@@ -5,13 +5,13 @@
 # model's credentials, the connection to the host application and the agent's secret key, reach
 # the network, and write the workspace's git repository and .state/. Of the machine they see the
 # workspace, this harness and a few files; the workspace is read-only except for .state/, .git
-# and the entries that already exist in shared/ and in the session's persona directory.
+# and the writable entries that already exist in shared/ and in the session's persona directory.
 #
 # The inner sandbox is where the model's shell commands and file tools run. It has the same
-# files without the credentials, the key, the Pi process or a network, and with .git and
-# .state/ read-only. No session can create a name at the workspace root, in shared/ or at the
-# top of a persona's directory, where programs outside the sandbox look for configuration, and
-# none can change a persona's instructions or a secret store.
+# files without the credentials, the key, the Pi process or a network, and with .git, .state/,
+# persona skills and skill drafts read-only. No session can create a name at the workspace root,
+# in shared/ or at the top of a persona's directory, where programs outside the sandbox look for
+# configuration. Instructions, installed skills, skills-lock.json and secret stores stay read-only.
 set -euo pipefail
 
 fail() {
@@ -43,7 +43,9 @@ if [[ "${1:-}" == --inner ]]; then
     --proc /proc --dev /dev --tmpfs /run --tmpfs "$agent_dir"
   )
   [ ! -d "$config" ] || args+=(--tmpfs "$config")
-  for dir in "$workspace/.state" "$workspace/.git"; do
+  shopt -s dotglob
+  for dir in "$workspace/.state" "$workspace/.git" "$workspace"/personas/*/{skills,skill-drafts}; do
+    [[ ! -L "$dir" && ! -L "${dir%/*}" ]] || continue
     [ ! -d "$dir" ] || args+=(--ro-bind "$dir" "$dir")
   done
   # bwrap is the first process of the new namespace and its environment can be read there, so
@@ -80,6 +82,9 @@ for dir in /bin /sbin /lib /lib32 /lib64; do
   fi
 done
 
+# The launcher names what loads. Trusting the folder would also load project settings and extensions.
+skill_args=(--no-approve --no-skills)
+
 # A session belongs to the workspace only when it starts at its root or in a persona's
 # directory. Started anywhere else, it gets an empty directory: the place could be the whole
 # home, or a directory an agent has filled.
@@ -88,6 +93,11 @@ persona="${cwd#"$workspace"/personas/}"
 if [ -f "$workspace/agent.yaml" ] &&
   { [ "$cwd" = "$workspace" ] || [[ "$cwd" == "$workspace"/personas/?* && "$persona" != */* ]]; }; then
   work="$cwd"
+  skill_dirs=("$workspace/.agents/skills")
+  [ "$cwd" = "$workspace" ] || skill_dirs+=("$cwd/.agents/skills" "$cwd/skills")
+  for dir in "${skill_dirs[@]}"; do
+    [[ -d "$dir" && ! -L "$dir" && ! -L "${dir%/*}" ]] && skill_args+=(--skill "$dir")
+  done
   mkdir -p "$workspace/.state"
   args+=(--ro-bind "$workspace" "$workspace" --bind "$workspace/.state" "$workspace/.state")
   [[ ! -L "$workspace/.git" && ! -L "$workspace/.state" ]] || fail "unexpected metadata symlink"
@@ -101,7 +111,7 @@ if [ -f "$workspace/agent.yaml" ] &&
   for dir in "${writable[@]}"; do
     [ ! -L "$dir" ] || fail "$dir must not be a symbolic link"
     for entry in "$dir"/*; do
-      case "${entry##*/}" in AGENTS.md | CLAUDE.md | secrets) continue ;; esac
+      case "${entry##*/}" in AGENTS.md | CLAUDE.md | secrets | skills-lock.json) continue ;; esac
       if [ ! -L "$entry" ] && { [ -f "$entry" ] || [ -d "$entry" ]; }; then
         args+=(--bind "$entry" "$entry")
       fi
@@ -156,4 +166,4 @@ fi
 system_prompt="$(<"$harness/pi/system.md")" || fail "cannot read $harness/pi/system.md"
 [[ "$system_prompt" =~ [^[:space:]] ]] || fail "$harness/pi/system.md is empty"
 exec bwrap "${args[@]}" --chdir "$work" -- "$harness/node_modules/.bin/pi" \
-  --system-prompt "$system_prompt" -e "$harness/pi/gate.ts" "${pi_args[@]}"
+  "${skill_args[@]}" --system-prompt "$system_prompt" -e "$harness/pi/gate.ts" "${pi_args[@]}"

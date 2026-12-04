@@ -40,13 +40,24 @@ test("initializes a workspace and preserves its contents on later runs", async (
     "shared/secrets/.gitkeep",
     "personas/first/AGENTS.md",
     "personas/first/tasks.md",
-    ...["memory", "routines", "secrets", "tools"].map((dir) => `personas/first/${dir}/.gitkeep`),
+    ...["memory", "routines", "secrets", "tools", "skills", "skill-drafts"].map(
+      (dir) => `personas/first/${dir}/.gitkeep`,
+    ),
   ])
     assert.equal(await read(file), "");
   assert.equal(await read("shared/schedule-adjustments.yaml"), "[]\n");
   assert.equal(
     (await run`git -C ${root} check-ignore .state/due.json`).stdout.trim(),
     ".state/due.json",
+  );
+  assert.equal(
+    (await run`git -C ${root} check-ignore personas/first/skill-drafts/proposal.md`).stdout.trim(),
+    "personas/first/skill-drafts/proposal.md",
+  );
+  assert.equal(
+    (await run`git -C ${root} check-ignore personas/first/skill-drafts/.gitkeep`.nothrow())
+      .exitCode,
+    1,
   );
   assert.equal((await run`git -C ${root} symbolic-ref --short HEAD`).stdout.trim(), "main");
   assert.match((await run`git -C ${root} ls-files -s harness`).stdout, /^160000 /);

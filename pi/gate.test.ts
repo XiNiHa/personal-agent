@@ -4,11 +4,13 @@ import type {
   ToolDefinition,
   ExtensionToolContext,
 } from "@earendil-works/pi-coding-agent";
-import { mkdtemp, mkdir, rm, readFile, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, rm, readFile, readdir, writeFile, symlink } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { YAML } from "zx";
+import { skillChange, writtenSkills } from "./skill-tools.ts";
 import { modelJudge } from "./judge.ts";
 import gate, { decide } from "./gate.ts";
 import { cliArgs } from "./trusted-tools.ts";
@@ -41,6 +43,10 @@ test("gate allowlist and defaults", () => {
       "t3_background_wait",
     ])
       assert.equal(action(prefix + name), "allow");
+    for (const page of ["html_render", "html_preview"]) {
+      assert.equal(action(prefix + page, { html: "<p>page</p>" }), "judge");
+      assert.equal(action(prefix + page, { html: "<p>page</p>", path: "file" }), "block");
+    }
     const send = (extra: object) =>
       action(prefix + "t3_thread_send", { threadId: "peer", message: "hello", ...extra });
     assert.equal(send({ mode: "queue" }), "allow");
@@ -664,4 +670,157 @@ test("the model registry receives only the policy and the call", async (t) => {
   await writeFile(join(root, "agent.yaml"), "timezone: UTC\ngate:\n  model: invalid\n");
   await assert.rejects(modelJudge(root)(input, ctx, signal));
   assert.equal(completions, 3);
+});
+
+test("written skills enforce the document format and owner-installed names", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "written-skills-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const base = join(root, "personas/writer");
+  const skills = writtenSkills(root, "writer");
+  const args = { name: "123", description: 'yes: # "quote" \\ *alias', instructions: "do work" };
+  const change = skillChange("save_skill", args);
+  assert.deepEqual(YAML.parse(change.document!.split("---\n")[1]), {
+    name: args.name,
+    description: args.description,
+  });
+  for (const bad of ["", ".", "-a", "a-", "a--b", "a/b", "A", "a".repeat(65)])
+    assert.throws(() => skillChange("save_skill", { ...args, name: bad }));
+  for (const description of ["", "a\nb", "a\x7fb", "a".repeat(1025)])
+    assert.throws(() => skillChange("save_skill", { ...args, description }));
+  for (const instructions of ["", "a".repeat(20001)])
+    assert.throws(() => skillChange("save_skill", { ...args, instructions }));
+  await mkdir(join(base, "skills"), { recursive: true });
+  assert.throws(() => skills.apply(change), /owner must create/);
+  await mkdir(join(base, "skill-drafts"));
+  for (const dir of [root, base]) {
+    const installed = join(dir, ".agents/skills", args.name);
+    await mkdir(installed, { recursive: true });
+    assert.throws(() => skills.apply(change), /owner installed/);
+    await rm(installed, { recursive: true });
+  }
+  await symlink(root, join(base, "skills", args.name));
+  assert.throws(() => skills.apply(change), /Expected a written skill/);
+});
+
+test("skill approval binds each judged document and draft to its own execution", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "skill-approval-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const persona = join(root, "personas/writer");
+  const skills = join(persona, "skills");
+  const drafts = join(persona, "skill-drafts");
+  for (const dir of [skills, drafts, join(root, ".state")]) await mkdir(dir, { recursive: true });
+  t.mock.method(process, "cwd", () => persona);
+  t.mock.property(process, "env", { ...process.env, PERSONAL_AGENT_SESSION_ROOT: root });
+  const tools = new Map<string, ToolDefinition>();
+  const handlers = new Map<
+    string,
+    (event: unknown, ctx: unknown) => Promise<{ block: true; reason: string } | undefined>
+  >();
+  const reviewed: string[] = [];
+  let verdict = '{"outcome":"allow"}';
+  gate(
+    {
+      registerTool(tool: ToolDefinition) {
+        tools.set(tool.name, tool);
+      },
+      getAllTools: () => [...tools.values()],
+      on(event: string, handler: never) {
+        handlers.set(event, handler);
+      },
+    } as unknown as ExtensionAPI,
+    async (input) => {
+      reviewed.push(input);
+      return verdict;
+    },
+  );
+  const branch = [user("Create skills")];
+  const cards: string[] = [];
+  const snapshots = new Map<string, Buffer>();
+  let approve = true;
+  const ctx = {
+    sessionManager: { getBranch: () => branch },
+    hasUI: true,
+    ui: {
+      async confirm(_title: string, summary: string) {
+        cards.push(summary);
+        const path = summary.split("Read the draft at ")[1];
+        if (path) {
+          assert.equal(join(drafts, path.split("/").at(-1)!), path);
+          snapshots.set(path, await readFile(path));
+        }
+        return approve;
+      },
+    },
+  };
+  const original = {
+    name: "fixture",
+    description: "A fixture",
+    instructions: "private instructions",
+  };
+  const call = (id: string, args: object, tool = "save_skill") =>
+    handlers.get("tool_call")!({ toolName: tool, toolCallId: id, input: args }, ctx);
+  const execute = (id: string, args: object, tool = "save_skill") =>
+    tools
+      .get(tool)!
+      .execute(id, args, undefined, undefined, ctx as unknown as ExtensionToolContext);
+  assert.equal(await call("first", original), undefined);
+  assert.match((await execute("first", original)).content[0].type, /text/);
+  assert.equal(cards.length, 0);
+  assert.deepEqual(await readdir(drafts), []);
+  verdict = deny("Needs owner review");
+  const a = { ...original, instructions: "sensitive alpha".repeat(800) };
+  const b = { ...original, instructions: "sensitive beta" };
+  assert.deepEqual(await Promise.all([call("a", a), call("b", b)]), [undefined, undefined]);
+  assert.equal(snapshots.size, 2);
+  for (const card of cards) {
+    assert.match(card, /Replace skill fixture/);
+    assert.match(card, /Needs owner review/);
+    assert.doesNotMatch(card, /sensitive|A fixture/);
+  }
+  const target = join(skills, "fixture/SKILL.md");
+  for (const [id, args] of [
+    ["b", b],
+    ["a", a],
+  ] as const) {
+    assert.ok(
+      reviewed.some((input) => JSON.parse(input).call.arguments.instructions === args.instructions),
+    );
+    await execute(id, args);
+    const expected = [...snapshots.values()].find((bytes) =>
+      bytes.toString().includes(args.instructions),
+    );
+    assert.deepEqual(await readFile(target), expected);
+  }
+  const capped = { ...original, instructions: "\0".repeat(20000) };
+  const reviewCount = reviewed.length;
+  assert.equal(await call("over-limit", capped), undefined);
+  assert.equal(reviewed.length, reviewCount);
+  assert.match(cards.at(-1)!, /input exceeds judge limit/);
+  await execute("over-limit", capped);
+  const before = await readFile(target);
+  assert.equal(await call("swapped", a), undefined);
+  await assert.rejects(execute("swapped", b), /No matching skill approval/);
+  approve = false;
+  assert.match((await call("decline", b))!.reason, /Owner declined/);
+  assert.deepEqual(await readdir(drafts), []);
+  assert.deepEqual(await readFile(target), before);
+  const count = cards.length;
+  verdict = '{"outcome":"deny","risk_level":"critical","rationale":"Critical"}';
+  assert.match((await call("critical", b))!.reason, /too dangerous/);
+  assert.equal(cards.length, count);
+  assert.deepEqual(await readdir(drafts), []);
+  branch[0] = user(
+    '[T3 Code: scheduled task "task" sent this prompt, not the user typing in this chat.]',
+  );
+  const reviews = reviewed.length;
+  for (const tool of ["save_skill", "remove_skill"])
+    assert.match((await call("schedule", original, tool))!.reason, /owner conversation/);
+  assert.equal(reviewed.length, reviews);
+  assert.equal(cards.length, count);
+  branch[0] = user("Remove it");
+  approve = true;
+  verdict = deny("Confirm removal");
+  assert.equal(await call("remove", { name: "fixture" }, "remove_skill"), undefined);
+  await execute("remove", { name: "fixture" }, "remove_skill");
+  assert.deepEqual(await readdir(skills), []);
 });

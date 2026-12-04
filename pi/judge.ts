@@ -103,6 +103,9 @@ export function judgeSession(judge: Judge, root?: string, persona?: string) {
       priorLeaf = ctx.sessionManager.getBranch().at(-1)?.id;
       due = undefined;
     },
+    scheduled(ctx: ExtensionContext) {
+      return wakeId(ctx.sessionManager.getBranch(), priorLeaf) !== undefined;
+    },
     beginDue(ctx: ExtensionContext) {
       const wake = wakeId(ctx.sessionManager.getBranch(), priorLeaf);
       if (!wake || (due?.wake === wake && due.text !== null)) return;

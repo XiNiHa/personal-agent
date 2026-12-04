@@ -15,6 +15,13 @@ import { browserSession, browserTool } from "./browser-gate.ts";
 import { judgeSession, modelJudge, type Judge, type Rule } from "./judge.ts";
 import calendar from "./google-calendar.ts";
 import { sandboxTools } from "./sandbox-tools.ts";
+import {
+  SkillError,
+  isSkillTool,
+  registerSkillTools,
+  skillChange,
+  writtenSkills,
+} from "./skill-tools.ts";
 import { trustedTools } from "./trusted-tools.ts";
 
 const hostPrefix = /^mcp__t3[-_]code__/;
@@ -46,6 +53,7 @@ const inherited = v.strictObject({
   target: v.optional(v.strictObject({})),
 });
 export function decide(name: string, args: Record<string, unknown>, peers: string[] = []) {
+  if (isSkillTool(name)) return;
   if (concealed.includes(name)) return ["block", "Use sandboxed bash instead."] as const;
   if (name === "vault") return ["allow", "Vault code requested by trusted tool"] as const;
   if (
@@ -62,6 +70,11 @@ export function decide(name: string, args: Record<string, unknown>, peers: strin
   }
   if (hostPrefix.test(name)) {
     const tool = name.replace(hostPrefix, "");
+    if (tool === "html_preview" || tool === "html_render") {
+      if ("path" in args)
+        return ["block", "Pass the page inline as html so it can be reviewed."] as const;
+      if (typeof args.html === "string") return;
+    }
     if (host.includes(tool)) return ["allow", "Listed host tool"] as const;
     if (tool === "t3_thread_send" && v.is(message, args) && peers.includes(args.threadId))
       return ["allow", "Configured peer"] as const;
@@ -172,9 +185,26 @@ export default function gate(pi: ExtensionAPI, judge?: Judge, readVersion = harn
     );
     return { approver, browser: browserSession(approver, profile) };
   };
+  const skills = profile && root ? writtenSkills(root, basename(cwd)) : undefined;
+  type Change = ReturnType<typeof skillChange>;
+  const approvals = new Map<string, { change: Change; expected?: boolean }>();
+  if (skills)
+    registerSkillTools(pi, (id, tool, args) => {
+      const approval = approvals.get(id);
+      approvals.delete(id);
+      const change = skillChange(tool, args);
+      if (
+        !approval ||
+        change.name !== approval.change.name ||
+        change.document !== approval.change.document
+      )
+        throw new Error("No matching skill approval for this call.");
+      return skills.apply(approval.change, approval.expected);
+    });
   let session = startSession();
   let breaker = turnBreaker();
   pi.on("agent_start", (_event, ctx) => {
+    approvals.clear();
     breaker = turnBreaker();
     session.approver.start(ctx);
   });
@@ -191,6 +221,7 @@ export default function gate(pi: ExtensionAPI, judge?: Judge, readVersion = harn
     settled = false;
     clearInterval(timer);
     timer = setInterval(endWhenIdle, 10_000).unref();
+    approvals.clear();
     session = startSession();
     pi.setActiveTools(pi.getActiveTools().filter((name) => !concealed.includes(name)));
   });
@@ -202,6 +233,8 @@ export default function gate(pi: ExtensionAPI, judge?: Judge, readVersion = harn
     const current = session;
     const turn = breaker;
     let reviewed: Rule[4], rationale: string | undefined;
+    let change: Change | undefined;
+    let expected: boolean | undefined;
     const stopped = "This turn was stopped because too many calls were held.";
     try {
       const stale = checkVersion();
@@ -214,15 +247,18 @@ export default function gate(pi: ExtensionAPI, judge?: Judge, readVersion = harn
         ? ["block", stopped]
         : stale
           ? ["block", initial === undefined ? unreadable : restart]
-          : tool
-            ? await current.browser.decide(tool, args, ctx)
-            : decide(
-                name,
-                args,
-                hostPrefix.test(name) && name.replace(hostPrefix, "") === "t3_thread_send"
-                  ? await readPeers()
-                  : [],
-              );
+          : isSkillTool(name) && (!skills || current.approver.scheduled(ctx))
+            ? ["block", "Skills can only change in an owner conversation in a persona session."]
+            : tool
+              ? await current.browser.decide(tool, args, ctx)
+              : decide(
+                  name,
+                  args,
+                  hostPrefix.test(name) && name.replace(hostPrefix, "") === "t3_thread_send"
+                    ? await readPeers()
+                    : [],
+                );
+      if (!table && isSkillTool(name)) change = skillChange(name, args);
       const [action, reason, description, detail, review] =
         table ??
         (await current.approver.decide(
@@ -248,22 +284,34 @@ export default function gate(pi: ExtensionAPI, judge?: Judge, readVersion = harn
       if (action === "ask" && !ctx.hasUI)
         rule = "This call needs the owner's approval, and the owner is not present.";
       if (action === "ask" && ctx.hasUI) {
-        const summary = (
-          (detail ? reason + "\n" + detail : auditRule ? reason : "") +
-          "\n" +
-          (description ?? JSON.stringify(args, null, 2))
-        )
-          .trimStart()
-          .replace(/[\p{Cf}\u007f-\u009f\u2028\u2029]/gu, "�");
-        // The owner approves what the card shows, so a request the card cannot show whole is not asked.
-        if (summary.length > maxSummary)
-          rule = "This call is too long to show the owner for approval.";
-        else if ((await ctx.ui.confirm("Allow " + name + " once?", summary)) === true)
+        const confirm = async (body: string) => {
+          const summary = (
+            (detail ? reason + "\n" + detail : auditRule ? reason : "") +
+            "\n" +
+            body
+          )
+            .trimStart()
+            .replace(/[\p{Cf}\u007f-\u009f\u2028\u2029]/gu, "�");
+          // The owner approves what the card shows, so a request the card cannot show whole is not asked.
+          if (summary.length > maxSummary)
+            rule = "This call is too long to show the owner for approval.";
+          else if ((await ctx.ui.confirm("Allow " + name + " once?", summary)) === true)
+            return true;
+          else rule = "Owner declined this call.";
+          return false;
+        };
+        if (change?.document !== undefined && skills) {
+          const card = await skills.confirm(change, confirm);
+          expected = card.exists;
+          if (card.approved) decision = "approved";
+        } else if (await confirm(description ?? JSON.stringify(args, null, 2)))
           decision = "approved";
-        else rule = "Owner declined this call.";
       }
-    } catch {
-      rule = "Gate failed. Ask the owner to check the gate configuration.";
+    } catch (e) {
+      rule =
+        e instanceof SkillError
+          ? e.message
+          : "Gate failed. Ask the owner to check the gate configuration.";
     }
     if (current !== session && auditRule) {
       decision = "blocked";
@@ -304,5 +352,6 @@ export default function gate(pi: ExtensionAPI, judge?: Judge, readVersion = harn
           "\nDo not bypass this through a workaround or indirect execution. Continue with a safer alternative and complete unaffected work. Report what remains blocked and why.";
       return { block: true, reason: rule };
     }
+    if (change) approvals.set(event.toolCallId, { change, expected });
   });
 }

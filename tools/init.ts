@@ -121,7 +121,10 @@ async function main() {
     else if (!stat.isDirectory()) throw new Error(`Expected directory: ${path}`);
     if (keep && !(await readdir(path)).length) await file(join(name, ".gitkeep"));
   }
-  await file(".gitignore", ".state/\n");
+  await file(
+    ".gitignore",
+    ".state/\npersonas/*/skill-drafts/*\n!personas/*/skill-drafts/.gitkeep\n",
+  );
   await dir(".state");
   await file("AGENTS.md");
   await dir("shared");
@@ -133,7 +136,7 @@ async function main() {
     const base = join("personas", name);
     await dir(base);
     for (const item of ["AGENTS.md", "tasks.md"]) await file(join(base, item));
-    for (const item of ["memory", "routines", "secrets", "tools"])
+    for (const item of ["memory", "routines", "secrets", "tools", "skills", "skill-drafts"])
       await dir(join(base, item), true);
   }
   if (!configStat) await file("agent.yaml", doc.toString());
