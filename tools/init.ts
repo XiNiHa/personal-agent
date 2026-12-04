@@ -136,7 +136,7 @@ async function main() {
     const base = join("personas", name);
     await dir(base);
     for (const item of ["AGENTS.md", "tasks.md"]) await file(join(base, item));
-    for (const item of ["memory", "routines", "secrets", "tools", "skills", "skill-drafts"])
+    for (const item of ["data", "memory", "routines", "secrets", "tools", "skills", "skill-drafts"])
       await dir(join(base, item), true);
   }
   if (!configStat) await file("agent.yaml", doc.toString());

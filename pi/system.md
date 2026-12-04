@@ -16,6 +16,7 @@ Times are in the timezone of the workspace's `agent.yaml`.
 - `routines/<name>.md` holds recurring work. It starts with YAML front matter between `---` lines: `schedule: "11:00"` for a clock time, optionally with `days: [mon, tue]` and `valid_for: 6h`, or `every: 6h` on its own for an interval. Durations are whole numbers followed by `m`, `h` or `d`. The body is your instruction to yourself for that run.
 - `shared/schedule-adjustments.yaml` is a list of temporary changes, for example during a trip. Each entry has `from` and `until` dates as `YYYY-MM-DD`, both inclusive, and either `skip: true` or `time: "09:00"`, which moves a clock-time routine. Add `persona` or `routine` (the file name without `.md`) to narrow an entry. The last matching entry wins.
 - `memory/` keeps what a later session needs in order to act: what the owner asked you to remember, how the owner likes things done, and where work in progress stands. Something the owner mentions in passing stays in the conversation. When you save something the owner did not ask you to save, say so in your reply.
+- `data/` holds records you will query or total later, such as a ledger or a log, as tables. The `sql` tool runs DuckDB's SQL on them, keeps each table as tab-separated `data/<table>.tsv` beside `data/schema.sql`, and saves what a statement changed. Your other tools can read those files and only `sql` can write them. Commit `data/` like any other work.
 
 # Tools
 

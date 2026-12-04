@@ -16,6 +16,7 @@ import { PhoneError, phoneSession, registerPhone } from "./phone.ts";
 import { browserSession, browserTool } from "./browser-gate.ts";
 import { judgeSession, modelJudge, type Judge, type Rule } from "./judge.ts";
 import calendar from "./google-calendar.ts";
+import { classifySql } from "./sql-rule.ts";
 import { sandboxTools } from "./sandbox-tools.ts";
 import {
   SkillError,
@@ -55,6 +56,13 @@ const inherited = v.strictObject({
   target: v.optional(v.strictObject({})),
 });
 export function decide(name: string, args: Record<string, unknown>, peers: string[] = []) {
+  if (name === "sql") {
+    if (!v.is(v.strictObject({ statement: v.string() }), args))
+      return ["block", "Invalid SQL arguments"] as const;
+    const kind = classifySql(args.statement);
+    if (kind !== "change") return ["allow", `SQL ${kind}`] as const;
+    return;
+  }
   if (isSkillTool(name)) return;
   if (concealed.includes(name)) return ["block", "Use sandboxed bash instead."] as const;
   if (name === "vault") return ["allow", "Vault code requested by trusted tool"] as const;

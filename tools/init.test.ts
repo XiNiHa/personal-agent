@@ -40,7 +40,7 @@ test("initializes a workspace and preserves its contents on later runs", async (
     "shared/secrets/.gitkeep",
     "personas/first/AGENTS.md",
     "personas/first/tasks.md",
-    ...["memory", "routines", "secrets", "tools", "skills", "skill-drafts"].map(
+    ...["data", "memory", "routines", "secrets", "tools", "skills", "skill-drafts"].map(
       (dir) => `personas/first/${dir}/.gitkeep`,
     ),
   ])

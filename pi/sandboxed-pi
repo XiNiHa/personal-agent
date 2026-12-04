@@ -33,8 +33,9 @@ agent_dir="$(readlink -m "${PI_CODING_AGENT_DIR:-$home/.pi/agent}")"
 [[ "$agent_dir" != "$workspace"/* ]] || fail "the agent directory must lie outside the workspace"
 
 # The inner sandbox, started by the gate extension from inside the outer one.
-if [[ "${1:-}" == --inner ]]; then
+if [[ "${1:-}" == --inner || "${1:-}" == --inner-data ]]; then
   [[ "${PERSONAL_AGENT_OUTER:-}" == 1 ]] || fail "inner mode runs only inside the outer sandbox"
+  mode="$1"
   shift
   args=(
     --die-with-parent --new-session --unshare-pid --unshare-net --unshare-ipc
@@ -46,7 +47,9 @@ if [[ "${1:-}" == --inner ]]; then
   [ ! -d "$config" ] || args+=(--tmpfs "$config")
   [ ! -d "$home/.t3/userdata/device" ] || args+=(--tmpfs "$home/.t3/userdata/device")
   shopt -s dotglob
-  for dir in "$workspace/.state" "$workspace/.git" "$workspace"/personas/*/{skills,skill-drafts}; do
+  protected=("$workspace/.state" "$workspace/.git" "$workspace"/personas/*/{skills,skill-drafts})
+  [[ "$mode" != --inner ]] || protected+=("$workspace"/personas/*/data)
+  for dir in "${protected[@]}"; do
     [[ ! -L "$dir" && ! -L "${dir%/*}" ]] || continue
     [ ! -d "$dir" ] || args+=(--ro-bind "$dir" "$dir")
   done

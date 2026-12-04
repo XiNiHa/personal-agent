@@ -398,6 +398,9 @@ test("tool routing, session context, browser snapshots and private audit", async
   };
   ctx.hasUI = true;
   assert.equal(await invoke("read"), undefined);
+  assert.equal(await invoke("sql", { statement: "SELECT 42" }), undefined);
+  assert.equal(await invoke("sql", { statement: "INSERT INTO items VALUES (1)" }), undefined);
+  assert.ok((await invoke("sql", { statement: 1 }))?.block);
   assert.ok((await invoke("grep"))?.block);
   assert.equal(await invoke("search", { query: "short" }), undefined);
   for (const prefix of ["mcp__t3-code__", "mcp__t3_code__"]) {
@@ -408,6 +411,14 @@ test("tool routing, session context, browser snapshots and private audit", async
   assert.match(cards.at(-1)!, /codemode/);
   assert.equal(0, descriptions.length);
   assert.equal(cards.length, 3);
+  const change = { statement: "DELETE FROM items" };
+  verdict = deny("Review deletion");
+  assert.ok((await invoke("sql", change))?.block);
+  assert.deepEqual(JSON.parse(descriptions.at(-1)!).call.arguments, change);
+  assert.match(cards.at(-1)!, /DELETE FROM items/);
+  approve = true;
+  verdict = '{"outcome":"deny","risk_level":"critical","rationale":"Critical"}';
+  assert.ok((await invoke("sql", change))?.block);
   const transcript = [
     {
       author: "host",

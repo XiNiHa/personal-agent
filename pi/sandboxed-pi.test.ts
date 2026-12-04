@@ -1,16 +1,18 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import test from "node:test";
+import type { ExtensionAPI, ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { sandboxTools } from "./sandbox-tools.ts";
 import * as v from "valibot";
 import { parse } from "../tools/lib/parse.ts";
 
 test(
-  "Pi RPC routes user bash into the inner sandbox with only the shared scratch area writable in /tmp",
+  "Pi routes SQL and user bash through the inner sandbox",
   {
     skip: !existsSync("/usr/bin/bwrap"),
     timeout: 20000,
@@ -28,6 +30,7 @@ test(
       join(root, "shared/secrets"),
       join(persona, "secrets"),
       join(persona, "memory"),
+      join(persona, "data"),
       join(persona, "apps"),
       join(base, ".t3/userdata/device/hosts"),
       join(persona, "skills"),
@@ -52,9 +55,32 @@ test(
     await writeFile(join(persona, "skills-lock.json"), "{}");
     await writeFile(join(agent, "marker"), "fixture");
     await writeFile(join(root, "agent.yaml"), "timezone: UTC\n");
+    const probe = join(base, "sql-probe.mjs");
+    await writeFile(
+      probe,
+      `
+      import { sandboxTools } from ${JSON.stringify(join(import.meta.dirname, "sandbox-tools.ts"))};
+      import { writeFile } from "node:fs/promises";
+      export default function (pi) {
+        pi.on("session_start", async () => {
+          let sql, write;
+          sandboxTools({ on() {}, registerTool(tool) { if (tool.name === "sql") sql = tool; if (tool.name === "write") write = tool; } },
+            ${JSON.stringify(import.meta.dirname)});
+          const run = (statement) => sql.execute("probe", { statement });
+          await run("CREATE TABLE records AS SELECT 42 AS n");
+          let writeError;
+          try { await write.execute("probe", { path: "data/records.tsv", content: "changed" }); } catch (cause) { writeError = cause.message; }
+          const result = await run("SELECT * FROM records WHERE starts_with(current_setting('allowed_directories')[1], '/tmp/work/')");
+          let error;
+          try { await run("SELECT * FROM missing_table"); } catch (cause) { error = cause.message; }
+          await writeFile("memory/sql-result", JSON.stringify({ parameters: sql.parameters, result, error, writeError }));
+        });
+      }
+    `,
+    );
     const child = spawn(
       join(import.meta.dirname, "sandboxed-pi"),
-      ["--no-extensions", "--no-tools", "--no-session", "--mode", "rpc"],
+      ["--no-extensions", "--no-tools", "--no-session", "--mode", "rpc", "-e", probe],
       {
         cwd: persona,
         env: {
@@ -85,6 +111,7 @@ test(
       test -r "$path"
       test ! -w "$path"
     done
+    if echo changed > data/records.tsv 2>/dev/null; then exit 1; fi
     test -w memory
     test ! -w /tmp
     test -w "$TMPDIR"
@@ -128,7 +155,26 @@ test(
         reply,
         "bash response",
       );
-      assert.equal(data.output.trim(), "confined");
+      assert.match(data.output.trim(), /confined$/);
+      const sql = parse(
+        v.object({
+          parameters: v.unknown(),
+          result: v.object({ content: v.unknown() }),
+          error: v.string(),
+          writeError: v.string(),
+        }),
+        JSON.parse(await readFile(join(persona, "memory/sql-result"), "utf8")),
+        "SQL probe",
+      );
+      assert.deepEqual(sql.parameters, {
+        type: "object",
+        properties: { statement: { type: "string", description: "One or more SQL statements" } },
+        required: ["statement"],
+        additionalProperties: false,
+      });
+      assert.deepEqual(sql.result.content, [{ type: "text", text: "n\n42\n" }]);
+      assert.match(sql.writeError, /read-only|EROFS/i);
+      assert.match(sql.error, /Table with name missing_table does not exist/i);
       return;
     }
     assert.fail("Pi exited before answering the RPC request");
@@ -178,5 +224,49 @@ test("launcher supplies only the applicable skill roots in discovery order", asy
       args.flatMap((arg, i) => (arg === "--skill" ? [args[i + 1]] : [])),
       expected,
     );
+  }
+});
+
+test("SQL passes its classification and writable sandbox mode to the launcher", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "sql-args-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await writeFile(join(dir, "sandboxed-pi"), '#!/bin/bash\ncat >/dev/null\nprintf "%s\\n" "$@"\n', {
+    mode: 0o755,
+  });
+  let sql!: ToolDefinition;
+  sandboxTools(
+    {
+      registerTool(tool: ToolDefinition) {
+        if (tool.name === "sql") sql = tool;
+      },
+      on() {},
+    } as unknown as ExtensionAPI,
+    dir,
+  );
+  for (const [statement, allow] of [
+    ["SELECT 1", "read"],
+    ["INSERT INTO t VALUES (1)", "insert"],
+    ["DELETE FROM t", "all"],
+  ]) {
+    const output = await sql.execute(
+      "test",
+      { statement },
+      undefined,
+      undefined,
+      {} as Parameters<typeof sql.execute>[4],
+    );
+    assert.deepEqual(output.content, [
+      {
+        type: "text",
+        text: [
+          "--inner-data",
+          process.execPath,
+          join(dir, "../tools/sql.ts"),
+          "--allow",
+          allow,
+          "",
+        ].join("\n"),
+      },
+    ]);
   }
 });
