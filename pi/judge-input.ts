@@ -4,6 +4,8 @@ import { join } from "node:path";
 import * as v from "valibot";
 import { parse } from "../tools/lib/parse.ts";
 
+import { PackageName } from "../tools/lib/workspace.ts";
+
 const limits = {
   message: 8_000,
   tool: 2_000,
@@ -118,11 +120,11 @@ export function transcript(branch: Branch): Entry[] {
   return result;
 }
 
-function ruleFile(root: string, path: string[]) {
+function ruleFile(root: string, path: string[], name = "AGENTS.md") {
   const handles: number[] = [];
   try {
     let dir = root;
-    for (const component of [...path, "AGENTS.md"]) {
+    for (const component of [...path, name]) {
       const fd = openSync(dir, constants.O_DIRECTORY | constants.O_NOFOLLOW);
       handles.push(fd);
       dir = join("/proc/self/fd", String(fd), component);
@@ -141,15 +143,25 @@ function ruleFile(root: string, path: string[]) {
   }
 }
 
+export function appRules(root: string, persona: string | undefined, pkg: string) {
+  const file = parse(PackageName, pkg, "package") + ".md";
+  return {
+    app: ruleFile(root, ["apps"], file),
+    persona_app: persona ? ruleFile(root, ["personas", persona, "apps"], file) : undefined,
+  };
+}
+
 export function judgeInput(
   branch: Branch,
   due: string | null,
   call: Record<string, unknown>,
   root?: string,
   persona?: string,
+  pkg?: string,
 ) {
   const rules = root
     ? {
+        ...(pkg ? appRules(root, persona, pkg) : {}),
         workspace: ruleFile(root, []),
         persona: persona ? ruleFile(root, ["personas", persona]) : undefined,
       }

@@ -115,7 +115,11 @@ export function judgeSession(judge: Judge, root?: string, persona?: string) {
         current.text ??= text;
       };
     },
-    async decide(call: Record<string, unknown>, ctx: ExtensionContext): Promise<Rule> {
+    async decide(
+      call: Record<string, unknown>,
+      ctx: ExtensionContext,
+      pkg?: string,
+    ): Promise<Rule> {
       const deadline = Date.now() + reviewMs;
       const description = JSON.stringify(call, null, 2);
       let failure = "Tool judge failed review";
@@ -127,6 +131,7 @@ export function judgeSession(judge: Judge, root?: string, persona?: string) {
           call,
           root,
           persona,
+          pkg,
         );
         if (input === undefined) failure += " (input exceeds judge limit)";
         else {

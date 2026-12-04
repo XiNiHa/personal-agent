@@ -1,0 +1,571 @@
+import type {
+  ExtensionAPI,
+  ExtensionContext,
+  ToolDefinition,
+  ToolResultEvent,
+} from "@earendil-works/pi-coding-agent";
+import { execFile } from "node:child_process";
+import { mkdtemp, readFile, realpath, rm } from "node:fs/promises";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
+import { promisify } from "node:util";
+import * as v from "valibot";
+import { parse } from "../tools/lib/parse.ts";
+import { PackageName, type personaDevices } from "../tools/lib/workspace.ts";
+import { appRules } from "./judge-input.ts";
+import type { judgeSession, Rule } from "./judge.ts";
+
+const word = v.pipe(v.string(), v.regex(/^[a-zA-Z0-9][\w.-]*$/));
+const openResult = v.object({
+  device: v.object({
+    hostId: v.literal("local"),
+    platform: v.literal("android"),
+    id: word,
+    name: v.string(),
+    booted: v.literal(true),
+  }),
+  agentDevice: v.object({
+    command: v.string(),
+    session: word,
+    targetArgs: v.strictTuple([
+      v.literal("--platform"),
+      v.literal("android"),
+      v.literal("--serial"),
+      word,
+      v.literal("--config"),
+      v.string(),
+      v.literal("--session"),
+      word,
+    ]),
+  }),
+});
+const hostArgs = { deviceId: v.string(), hostId: v.optional(v.literal("local")) };
+const openArgs = v.strictObject(hostArgs);
+const closeArgs = v.strictObject({ ...hostArgs, shutdown: v.optional(v.boolean()) });
+
+export async function deviceBinding(raw: unknown, id: string, home = homedir()) {
+  const {
+    device,
+    agentDevice: { session, targetArgs, command },
+  } = parse(openResult, raw, "device result");
+  const base = join(home, ".t3/userdata/device");
+  const dir = join(base, "targets", session);
+  if (
+    (id !== device.name && id !== device.id) ||
+    device.id !== targetArgs[3] ||
+    session !== targetArgs[7] ||
+    command !== join(dir, "agent-device") ||
+    dirname(targetArgs[5]) !== join(base, "hosts") ||
+    !/\/[\w-]+\.json$/.test(targetArgs[5])
+  )
+    throw new PhoneError("Invalid device binding");
+  const launcher = join(dir, "agent-device-launcher.mjs");
+  if ((await realpath(launcher)) !== launcher || (await realpath(targetArgs[5])) !== targetArgs[5])
+    throw new PhoneError("Unexpected device path");
+  const source = parse(v.string(), await readFile(launcher, "utf8"), "launcher");
+  const match = /^const entry = ("[^"\n]+");$/m.exec(source);
+  const entry = parse(v.string(), match && JSON.parse(match[1]), "device entry");
+  const prefix = join(home, ".t3/tools/agent-device") + "/";
+  if (
+    !entry.startsWith(prefix) ||
+    !/^[\w.-]+\/node_modules\/agent-device\/bin\/agent-device\.mjs$/.test(
+      entry.slice(prefix.length),
+    ) ||
+    (await realpath(entry)) !== entry
+  )
+    throw new PhoneError("Unexpected device entry");
+  return { entry, targetArgs, serial: device.id };
+}
+const privateTemp = "/run/phone";
+type Target = Awaited<ReturnType<typeof deviceBinding>>;
+export class PhoneError extends Error {}
+export class DeviceInUse extends PhoneError {}
+class SessionMissing extends PhoneError {}
+async function cli(target: Target, args: string[]): Promise<unknown> {
+  try {
+    const [cmd, ...rest] = args;
+    const { stdout } = await promisify(execFile)(
+      process.execPath,
+      [target.entry, cmd, ...target.targetArgs, "--json", ...rest],
+      {
+        cwd: privateTemp,
+        env: { HOME: privateTemp, TMPDIR: privateTemp, PATH: "/usr/bin:/bin" },
+        timeout: 45_000,
+        maxBuffer: 8 * 1024 * 1024,
+      },
+    );
+    return parse(
+      v.object({ success: v.literal(true), data: v.optional(v.unknown()) }),
+      JSON.parse(stdout),
+      "device response",
+    ).data;
+  } catch (error) {
+    if (v.is(v.object({ stdout: v.string() }), error)) {
+      const failure = v.object({ error: v.object({ code: v.string() }) });
+      let decoded: unknown;
+      try {
+        decoded = JSON.parse(error.stdout);
+      } catch {
+        /* The CLI can also fail before emitting JSON. */
+      }
+      if (v.is(failure, decoded)) {
+        const {
+          error: { code },
+        } = parse(failure, decoded, "device failure");
+        if (code === "DEVICE_IN_USE")
+          throw new DeviceInUse("Device in use by another session.", { cause: error });
+        if (code === "SESSION_NOT_FOUND")
+          throw new SessionMissing("No open device session.", { cause: error });
+      }
+    }
+    throw new PhoneError("Device command failed. Read the screen or reopen the device.", {
+      cause: error,
+    });
+  }
+}
+const appSchema = v.object({
+  platform: v.literal("android"),
+  package: PackageName,
+  activity: v.string(),
+});
+type App = Pick<v.InferOutput<typeof appSchema>, "package" | "activity">;
+const ref = v.pipe(v.string(), v.regex(/^@e\d+(?:~s\d+)?$/));
+const integer = v.pipe(v.number(), v.safeInteger(), v.minValue(0));
+const device = v.string();
+const gesture = v.picklist(["press", "longpress"]);
+const request = v.union([
+  v.strictObject({ device, action: v.picklist(["read", "screenshot", "back", "home", "close"]) }),
+  v.strictObject({ device, action: v.literal("open"), app: PackageName }),
+  v.strictObject({
+    device,
+    action: v.literal("url"),
+    app: PackageName,
+    url: v.pipe(v.string(), v.url(), v.regex(/^[a-z][a-z0-9+.-]*:/i)),
+  }),
+  v.strictObject({ device, action: gesture, ref }),
+  v.strictObject({ device, action: gesture, x: integer, y: integer }),
+  v.strictObject({ device, action: v.literal("type"), text: v.string() }),
+  v.strictObject({ device, action: v.literal("fill"), ref, text: v.string() }),
+  v.strictObject({
+    device,
+    action: v.literal("scroll"),
+    direction: v.picklist(["up", "down", "left", "right"]),
+  }),
+  v.strictObject({ device, action: v.literal("wait"), ms: v.pipe(integer, v.maxValue(30_000)) }),
+]);
+type Request = v.InferOutput<typeof request>;
+function actionArgs(a: Request) {
+  switch (a.action) {
+    case "open":
+      return ["open", a.app];
+    case "url":
+      return ["open", a.app, "--", a.url];
+    case "press":
+    case "longpress":
+      return [a.action, "--settle", ...("ref" in a ? [a.ref] : [String(a.x), String(a.y)])];
+    case "fill":
+      return ["fill", "--settle", "--", a.ref, a.text];
+    case "type":
+      return ["type", "--", a.text];
+    case "wait":
+      return ["wait", String(a.ms)];
+    case "scroll":
+      return ["scroll", a.direction, "--settle"];
+    case "back":
+      return ["back", "--settle"];
+    default:
+      return [a.action];
+  }
+}
+const optionalText = v.optional(v.string());
+const snapshot = v.object({
+  refsGeneration: v.optional(integer),
+  nodes: v.array(
+    v.object({
+      index: v.optional(integer),
+      parentIndex: v.optional(integer),
+      bundleId: optionalText,
+      contentDescription: optionalText,
+      checked: v.optional(v.boolean()),
+      selected: v.optional(v.boolean()),
+      enabled: v.optional(v.boolean()),
+      editable: v.optional(v.boolean()),
+      hittable: v.optional(v.boolean()),
+      visibleToUser: v.optional(v.boolean()),
+      ref: optionalText,
+      kind: optionalText,
+      label: optionalText,
+      text: optionalText,
+      value: optionalText,
+      password: v.optional(v.boolean()),
+    }),
+  ),
+});
+function frame(raw: unknown, pkg: string) {
+  if (!v.is(snapshot, raw)) throw new PhoneError("Invalid phone screen.");
+  const { nodes, refsGeneration } = parse(snapshot, raw, "phone screen");
+  const refs = new Map<string, string>();
+  const indexed = new Map(nodes.map((n) => [n.index, n]));
+  function* ancestors(n: (typeof nodes)[number]) {
+    const seen = new Set([n]);
+    while (n.parentIndex !== undefined) {
+      const parent = indexed.get(n.parentIndex);
+      if (!parent || seen.has(parent)) break;
+      seen.add(parent);
+      yield parent;
+      n = parent;
+    }
+  }
+  const visible = nodes.filter((n) => n.bundleId === pkg && n.visibleToUser !== false);
+  const hasHittableChild = new Set(
+    visible.filter((n) => n.hittable).flatMap((n) => [...ancestors(n)]),
+  );
+  const shown = new Map<
+    (typeof nodes)[number],
+    { key?: string; body: string; wordless: boolean; descendants: string }
+  >();
+  for (const n of visible) {
+    const words = n.password
+      ? ["Password field"]
+      : [
+          ...new Set(
+            [n.label, n.text, n.value, n.contentDescription].filter((value) => value?.trim()),
+          ),
+        ];
+    if (
+      !words.length &&
+      !n.editable &&
+      n.checked === undefined &&
+      !(n.hittable && !hasHittableChild.has(n))
+    )
+      continue;
+    let key = n.ref?.replace(/^@?/, "@");
+    if (key && !v.is(ref, key)) key = undefined;
+    if (key && !key.includes("~") && refsGeneration !== undefined) key += "~s" + refsGeneration;
+    const body = [
+      "[" + (n.kind ?? "element") + "]",
+      ...words.map((w) => JSON.stringify(w)),
+      n.checked !== undefined && (n.checked ? "[checked]" : "[unchecked]"),
+      n.selected && "[selected]",
+      n.enabled === false && "[disabled]",
+      n.editable && "[editable]",
+    ]
+      .filter(Boolean)
+      .join(" ");
+    shown.set(n, { key, body, wordless: !words.length, descendants: "" });
+  }
+  const lines = ["App: " + pkg];
+  for (const [node, row] of shown) {
+    let depth = 0;
+    for (const ancestor of ancestors(node)) {
+      const parent = shown.get(ancestor);
+      if (!parent) continue;
+      depth++;
+      if (parent.wordless && parent.descendants.length < 300)
+        parent.descendants = (
+          parent.descendants +
+          (parent.descendants ? "; " : "") +
+          row.body
+        ).slice(0, 300);
+    }
+    lines.push("  ".repeat(depth) + [row.key, row.body].filter(Boolean).join(" "));
+  }
+  for (const { key, body, descendants } of shown.values()) {
+    if (!key) continue;
+    if (refs.has(key)) throw new PhoneError("Duplicate phone ref");
+    refs.set(key, key + " " + body + (descendants ? " > " + descendants : ""));
+  }
+  return { refs, text: lines.join("\n") };
+}
+type Grants = ReturnType<typeof personaDevices>;
+type Bound = {
+  target: Target;
+  last: number;
+  pending?: Promise<void>;
+  detached?: boolean;
+  screen?: { app: App; refs: Map<string, string> };
+};
+type Content =
+  | { type: "text"; text: string }
+  | { type: "image"; data: string; mimeType: "image/png" };
+const text = (value: string): Content => ({ type: "text", text: value });
+function same(a: App, b: App) {
+  return a.package === b.package && a.activity === b.activity;
+}
+function listed(app: App, apps: string[]) {
+  const activity = app.activity.replace(/^\./, app.package + ".");
+  return apps.some((entry) => {
+    const [pkg, screen] = entry.split("/");
+    return pkg === app.package && (!screen || screen.replace(/^\./, pkg + ".") === activity);
+  });
+}
+export function phoneSession(
+  grants: Grants,
+  root: string,
+  persona: string,
+  judge: ReturnType<typeof judgeSession>,
+  run = cli,
+  bind = deviceBinding,
+  temp = privateTemp,
+) {
+  const devices = new Map<string, Bound>();
+  const shown = new Set<string>();
+  const state = async (d: Bound): Promise<App> => {
+    const { package: pkg, activity } = parse(
+      appSchema,
+      await run(d.target, ["appstate"]),
+      "foreground app",
+    );
+    return { package: pkg, activity };
+  };
+  const permits = new Map<string, { args: string; execute: () => Promise<Content[]> }>();
+  const opens = new Map<string, string>();
+  function hostDecision(tool: string, args: unknown): Rule | undefined {
+    if (
+      tool === "device_open" &&
+      v.is(openArgs, args) &&
+      [...grants.values()].some((g) => g.id === args.deviceId)
+    )
+      return ["allow", "Granted Android device"];
+    if (
+      tool === "device_close" &&
+      v.is(closeArgs, args) &&
+      args.shutdown === true &&
+      [...devices.values()].some((d) => !d.detached && d.target.serial === args.deviceId)
+    )
+      return ["allow", "Bound Android device"];
+  }
+  async function shutdown(name: string, d: Bound): Promise<void> {
+    if (devices.get(name) !== d) return;
+    if (d.pending) {
+      await d.pending;
+      return shutdown(name, d);
+    }
+    const finished = Promise.withResolvers<void>();
+    d.pending = finished.promise;
+    try {
+      try {
+        await run(d.target, ["close", "--shutdown"]);
+      } catch (error) {
+        if (!(error instanceof SessionMissing)) throw error;
+        await run(d.target, ["shutdown"]);
+      }
+      for (const [alias, bound] of devices) if (bound === d) devices.delete(alias);
+    } finally {
+      d.pending = undefined;
+      finished.resolve();
+    }
+  }
+  return {
+    hostDecision,
+    opened(id: string, args: unknown) {
+      if (v.is(openArgs, args) && hostDecision("device_open", args)) opens.set(id, args.deviceId);
+    },
+    async observe(event: ToolResultEvent, tool: string) {
+      const id = opens.get(event.toolCallId);
+      opens.delete(event.toolCallId);
+      if (event.isError) return;
+      if (tool === "device_close" && v.is(closeArgs, event.input)) {
+        for (const [name, d] of devices)
+          if (d.target.serial === event.input.deviceId) {
+            if (event.input.shutdown) devices.delete(name);
+            else d.detached = true;
+          }
+      }
+      if (tool !== "device_open" || !id) return;
+      for (const [name, grant] of grants) if (grant.id === id) devices.delete(name);
+      try {
+        const wrapper = parse(
+          v.optional(v.object({ structuredContent: v.optional(v.unknown()) })),
+          event.structuredContent,
+          "device envelope",
+        );
+        const raw =
+          wrapper?.structuredContent ??
+          event.structuredContent ??
+          JSON.parse(event.content.find((p) => p.type === "text")?.text ?? "null");
+        const target = await bind(raw, id);
+        const bound = { target, last: Date.now() };
+        for (const [name, g] of grants) if (g.id === id) devices.set(name, bound);
+      } catch {
+        // An invalid host result grants no device access.
+      }
+    },
+    clear() {
+      permits.clear();
+      opens.clear();
+    },
+    async cleanup(idle = false) {
+      const distinct = new Map([...devices].map(([name, d]) => [d, name]));
+      const results = await Promise.allSettled(
+        [...distinct].map(async ([d, name]) => {
+          if (!idle || (!d.pending && Date.now() - d.last >= 600_000)) await shutdown(name, d);
+        }),
+      );
+      for (const result of results) if (result.status === "rejected") throw result.reason;
+    },
+    async decide(
+      raw: unknown,
+      ctx: ExtensionContext,
+    ): Promise<{ rule: Rule; approve?: (id: string) => void }> {
+      if (!v.is(request, raw)) return { rule: ["block", "Invalid phone action or arguments."] };
+      const a = parse(request, raw, "phone action");
+      const d = devices.get(a.device),
+        grant = grants.get(a.device);
+      if (!d || d.detached || !grant) return { rule: ["block", "Open the granted device first."] };
+      if ("app" in a && !grant.apps.includes(a.app))
+        return { rule: ["block", "Choose a listed app."] };
+      d.last = Date.now();
+      const free = ["open", "url", "close", "home", "back"].includes(a.action);
+      const app = free ? undefined : await state(d);
+      const screen = d.screen;
+      const line =
+        "ref" in a && app && screen && same(app, screen.app) ? screen.refs.get(a.ref) : undefined;
+      if ("ref" in a && !line)
+        return { rule: ["block", "Read the screen first and use a ref it showed."] };
+      const { device: name, ...fields } = a;
+      const call = {
+        tool: "phone",
+        device: name,
+        app: a.action === "url" ? { package: a.app } : app,
+        arguments: line ? { ...fields, ref: line } : fields,
+      };
+      const unlisted = app && !listed(app, grant.apps);
+      let rule: Rule;
+      if (unlisted || "x" in a)
+        rule = [
+          "ask",
+          unlisted ? "Unlisted phone screen" : "Phone coordinates need approval",
+          JSON.stringify(call, null, 2),
+        ];
+      else if (a.action === "url") rule = await judge.decide(call, ctx, a.app);
+      else if (app && ["press", "longpress", "fill", "type"].includes(a.action))
+        rule = await judge.decide(call, ctx, app.package);
+      else rule = ["allow", "Granted phone action"];
+      async function execute(): Promise<Content[]> {
+        if (devices.get(name) !== d || !d || d.detached || !grant || d.pending)
+          throw new PhoneError("Device changed or is busy. Retry.");
+        const finished = Promise.withResolvers<void>();
+        d.pending = finished.promise;
+        d.last = Date.now();
+        try {
+          if ((app && !same(app, await state(d))) || ("ref" in a && screen !== d.screen))
+            throw new PhoneError("Phone screen changed. Read the screen first.");
+          d.screen = undefined;
+          if (a.action !== "read" && a.action !== "screenshot") await run(d.target, actionArgs(a));
+          if (a.action === "close") return [text("Closed.")];
+          const before = await state(d);
+          const visible = (front: App) =>
+            listed(front, grant.apps) ||
+            (unlisted && app && same(app, front) && ["read", "screenshot"].includes(a.action));
+          const hidden = (front: App) => [text("Foreground app: " + front.package)];
+          if (!visible(before)) return hidden(before);
+          let image: Content | undefined;
+          if (a.action === "screenshot") {
+            const dir = await mkdtemp(join(temp, "shot-"));
+            try {
+              const file = join(dir, "screen.png");
+              await run(d.target, ["screenshot", file]);
+              const after = await state(d);
+              if (!same(before, after)) return hidden(after);
+              image = {
+                type: "image",
+                mimeType: "image/png",
+                data: (await readFile(file)).toString("base64"),
+              };
+            } finally {
+              await rm(dir, { recursive: true, force: true });
+            }
+          }
+          const snapshotData = await run(d.target, ["snapshot"]);
+          const after = await state(d);
+          if (!same(before, after) || !visible(after)) return hidden(after);
+          const result = frame(snapshotData, before.package);
+          const content: Content[] = [];
+          if (a.action === "open" && before.package === a.app && !shown.has(before.package)) {
+            for (const instruction of Object.values(appRules(root, persona, before.package)))
+              if (instruction) content.push(text(instruction));
+            shown.add(before.package);
+          }
+          d.screen = { app: before, refs: result.refs };
+          content.push(text(result.text));
+          if (image) content.push(image);
+          return content;
+        } finally {
+          d.pending = undefined;
+          finished.resolve();
+          d.last = Date.now();
+        }
+      }
+      return { rule, approve: (id) => permits.set(id, { args: JSON.stringify(a), execute }) };
+    },
+    async execute(id: string, args: unknown) {
+      const permit = permits.get(id);
+      permits.delete(id);
+      if (!permit || permit.args !== JSON.stringify(parse(request, args, "phone action")))
+        throw new PhoneError("Missing approval for this phone call.");
+      return { content: await permit.execute(), details: {} };
+    },
+  };
+}
+
+export function registerPhone(
+  pi: ExtensionAPI,
+  grants: Grants,
+  execute: ReturnType<typeof phoneSession>["execute"],
+) {
+  pi.registerTool({
+    name: "phone",
+    label: "Phone",
+    description: [
+      "Use an app on a phone the owner set up for you. Open the phone first with the host's `device_open`, giving its device id from the list below. Then start with `open` and one of that phone's apps. Every action answers with the screen as it is afterwards, one element per line; `press`, `longpress` and `fill` take the ref at the start of a line of the latest screen. `url` hands a link to one of the apps. `read` shows the screen again and `screenshot` adds a picture of it. You see and touch only the listed apps and screens: from anywhere else, use `back` or `home`, or ask the owner. Pressing at `x` and `y` needs the owner each time. A phone turns itself off after ten minutes without use.",
+      ...[...grants].map(
+        ([name, grant]) => `- ${name} (device id ${grant.id}): ${grant.apps.join(", ")}`,
+      ),
+    ].join("\n"),
+    parameters: {
+      type: "object",
+      additionalProperties: false,
+      required: ["device", "action"],
+      properties: {
+        device: {
+          description: "The phone name from the list",
+          type: "string",
+          enum: [...grants.keys()],
+        },
+        action: {
+          description: "The action to perform",
+          type: "string",
+          enum: [
+            "open",
+            "url",
+            "read",
+            "screenshot",
+            "press",
+            "longpress",
+            "fill",
+            "type",
+            "scroll",
+            "back",
+            "home",
+            "wait",
+            "close",
+          ],
+        },
+        app: { description: "A listed app's package, for open and url", type: "string" },
+        url: { description: "The link to open", type: "string" },
+        ref: { description: "An element ref from the latest screen", type: "string" },
+        text: { description: "Text to enter", type: "string" },
+        direction: {
+          description: "The direction to scroll",
+          type: "string",
+          enum: ["up", "down", "left", "right"],
+        },
+        ms: { description: "Milliseconds to wait, up to 30000", type: "integer" },
+        x: { description: "Horizontal screen coordinate", type: "integer" },
+        y: { description: "Vertical screen coordinate", type: "integer" },
+      },
+    } as ToolDefinition["parameters"],
+    execute,
+  });
+}

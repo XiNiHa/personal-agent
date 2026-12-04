@@ -28,6 +28,8 @@ test(
       join(root, "shared/secrets"),
       join(persona, "secrets"),
       join(persona, "memory"),
+      join(persona, "apps"),
+      join(base, ".t3/userdata/device/hosts"),
       join(persona, "skills"),
       join(persona, "skill-drafts"),
     ])
@@ -45,6 +47,7 @@ test(
         );
       }
     }
+    await writeFile(join(base, ".t3/userdata/device/hosts/marker"), "token");
     await writeFile(join(persona, "AGENTS.md"), "fixture");
     await writeFile(join(persona, "skills-lock.json"), "{}");
     await writeFile(join(agent, "marker"), "fixture");
@@ -76,8 +79,9 @@ test(
     set -eu
     if printenv T3_MCP_BEARER_TOKEN >/dev/null; then exit 1; fi
     test ! -e "$HOME/agent/marker"
+    test ! -e "$HOME/.t3/userdata/device/hosts/marker"
     test ! -e /run/personal-agent-vault.sock
-    for path in ../../.state ../../.git ../../shared/secrets secrets AGENTS.md skills-lock.json skills skill-drafts .; do
+    for path in ../../.state ../../.git ../../shared/secrets secrets AGENTS.md skills-lock.json skills skill-drafts apps .; do
       test -r "$path"
       test ! -w "$path"
     done
@@ -158,6 +162,16 @@ test("launcher supplies only the applicable skill roots in discovery order", asy
         PI_CODING_AGENT_DIR: join(base, "agent"),
       },
     }).split("\0");
+    for (const path of [
+      ".t3/tools/agent-device",
+      ".t3/userdata/device/hosts",
+      ".t3/userdata/device/targets",
+    ]) {
+      assert.equal(
+        args.some((arg, i) => arg === "--ro-bind-try" && args[i + 1] === join(base, path)),
+        cwd !== base,
+      );
+    }
     assert.ok(args.includes("--no-approve"));
     assert.ok(args.includes("--no-skills"));
     assert.deepEqual(

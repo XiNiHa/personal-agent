@@ -6,9 +6,10 @@
 # the network, and write the workspace's git repository and .state/. Of the machine they see the
 # workspace, this harness and a few files; the workspace is read-only except for .state/, .git
 # and the writable entries that already exist in shared/ and in the session's persona directory.
+# Workspace sessions also see the host's device client and its token.
 #
 # The inner sandbox is where the model's shell commands and file tools run. It has the same
-# files without the credentials, the key, the Pi process or a network, and with .git, .state/,
+# files without the credentials, the device token, the key, the Pi process or a network, and with .git, .state/,
 # persona skills and skill drafts read-only. No session can create a name at the workspace root,
 # in shared/ or at the top of a persona's directory, where programs outside the sandbox look for
 # configuration. Instructions, installed skills, skills-lock.json and secret stores stay read-only.
@@ -43,6 +44,7 @@ if [[ "${1:-}" == --inner ]]; then
     --proc /proc --dev /dev --tmpfs /run --tmpfs "$agent_dir"
   )
   [ ! -d "$config" ] || args+=(--tmpfs "$config")
+  [ ! -d "$home/.t3/userdata/device" ] || args+=(--tmpfs "$home/.t3/userdata/device")
   shopt -s dotglob
   for dir in "$workspace/.state" "$workspace/.git" "$workspace"/personas/*/{skills,skill-drafts}; do
     [[ ! -L "$dir" && ! -L "${dir%/*}" ]] || continue
@@ -67,7 +69,7 @@ cwd="$(pwd -P)"
 args=(
   # A separate process namespace hides the host's processes, their arguments and environments.
   --die-with-parent --unshare-pid --unshare-ipc --unshare-uts
-  --proc /proc --dev /dev --tmpfs /tmp --tmpfs /tmp/work --tmpfs /run --dir /run/pi-cache --dir /tmp/pi-output
+  --proc /proc --dev /dev --tmpfs /tmp --tmpfs /tmp/work --tmpfs /run --dir /run/phone --dir /run/pi-cache --dir /tmp/pi-output
   --ro-bind /usr /usr --ro-bind /etc /etc
   --ro-bind-try /run/systemd/resolve /run/systemd/resolve
   --ro-bind-try /run/personal-agent-vault.sock /run/personal-agent-vault.sock
@@ -92,6 +94,9 @@ work=/tmp
 persona="${cwd#"$workspace"/personas/}"
 if [ -f "$workspace/agent.yaml" ] &&
   { [ "$cwd" = "$workspace" ] || [[ "$cwd" == "$workspace"/personas/?* && "$persona" != */* ]]; }; then
+  for dir in "$home/.t3/tools/agent-device" "$home/.t3/userdata/device/"{hosts,targets}; do
+    args+=(--ro-bind-try "$dir" "$dir")
+  done
   work="$cwd"
   skill_dirs=("$workspace/.agents/skills")
   [ "$cwd" = "$workspace" ] || skill_dirs+=("$cwd/.agents/skills" "$cwd/skills")
@@ -111,7 +116,7 @@ if [ -f "$workspace/agent.yaml" ] &&
   for dir in "${writable[@]}"; do
     [ ! -L "$dir" ] || fail "$dir must not be a symbolic link"
     for entry in "$dir"/*; do
-      case "${entry##*/}" in AGENTS.md | CLAUDE.md | secrets | skills-lock.json) continue ;; esac
+      case "${entry##*/}" in AGENTS.md | CLAUDE.md | secrets | apps | skills-lock.json) continue ;; esac
       if [ ! -L "$entry" ] && { [ -f "$entry" ] || [ -d "$entry" ]; }; then
         args+=(--bind "$entry" "$entry")
       fi

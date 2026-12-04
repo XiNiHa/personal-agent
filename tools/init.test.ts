@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { $ } from "zx";
-import { load, workspaceConfig } from "./lib/workspace.ts";
+import { load, personaDevices, workspaceConfig } from "./lib/workspace.ts";
 
 async function fixture(t: TestContext) {
   const temp = await mkdtemp(join(tmpdir(), "workspace-init-"));
@@ -130,4 +130,37 @@ test("reads optional per-persona calendar settings", async (t) => {
     "timezone: UTC\npersonas: {first: {calendar: {read_without_asking: true}}}",
   );
   await assert.rejects(workspaceConfig(temp), /Invalid persona configuration/);
+});
+
+test("device grants validate identifiers, resolve defaults and require a defined device", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "device-grants-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const config = async (name: string, app: string, id?: string) => {
+    await writeFile(
+      join(root, "agent.yaml"),
+      JSON.stringify({
+        timezone: "UTC",
+        devices: { handset: null, second: { id: id ?? "tablet" } },
+        personas: { worker: { devices: { [name]: { apps: [app] } } } },
+      }),
+    );
+    return workspaceConfig(root);
+  };
+  const pkg = "com.example.chat";
+  assert.deepEqual(personaDevices(await config("handset", pkg), "worker").get("handset"), {
+    id: "handset",
+    apps: [pkg],
+  });
+  assert.equal(
+    personaDevices(await config("second", pkg + "/.Chat"), "worker").get("second")?.id,
+    "tablet",
+  );
+  for (const [name, app, id] of [
+    ["unknown", pkg],
+    ["../x", pkg],
+    ["handset", "../x"],
+    ["handset", pkg + "/../x"],
+    ["handset", pkg, "--help"],
+  ])
+    await assert.rejects(config(name, app, id));
 });

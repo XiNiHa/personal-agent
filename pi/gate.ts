@@ -11,6 +11,8 @@ import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import * as v from "valibot";
 import { parse } from "../tools/lib/parse.ts";
+import { workspaceConfig, personaDevices } from "../tools/lib/workspace.ts";
+import { PhoneError, phoneSession, registerPhone } from "./phone.ts";
 import { browserSession, browserTool } from "./browser-gate.ts";
 import { judgeSession, modelJudge, type Judge, type Rule } from "./judge.ts";
 import calendar from "./google-calendar.ts";
@@ -138,7 +140,12 @@ function turnBreaker() {
   };
 }
 
-export default function gate(pi: ExtensionAPI, judge?: Judge, readVersion = harnessVersion) {
+export default function gate(
+  pi: ExtensionAPI,
+  judge?: Judge,
+  readVersion = harnessVersion,
+  createPhone = phoneSession,
+) {
   const version = () => {
     try {
       return readVersion();
@@ -171,7 +178,6 @@ export default function gate(pi: ExtensionAPI, judge?: Judge, readVersion = harn
     quietSince = Date.now();
     settled = true;
   });
-  pi.on("session_shutdown", () => clearInterval(timer));
   const root = process.env.PERSONAL_AGENT_SESSION_ROOT || undefined;
   const log = join(root ? join(root, ".state") : getAgentDir(), "gate.log");
   const cwd = process.cwd();
@@ -183,7 +189,11 @@ export default function gate(pi: ExtensionAPI, judge?: Judge, readVersion = harn
       root,
       profile ? basename(cwd) : undefined,
     );
-    return { approver, browser: browserSession(approver, profile) };
+    return {
+      approver,
+      phone: undefined as ReturnType<typeof phoneSession> | undefined,
+      browser: browserSession(approver, profile),
+    };
   };
   const skills = profile && root ? writtenSkills(root, basename(cwd)) : undefined;
   type Change = ReturnType<typeof skillChange>;
@@ -202,28 +212,87 @@ export default function gate(pi: ExtensionAPI, judge?: Judge, readVersion = harn
       return skills.apply(approval.change, approval.expected);
     });
   let session = startSession();
+  const retired = new Set<() => Promise<void>>();
+  async function cleanupPhones(idle = false) {
+    const retries = [...retired].map(async (cleanup) => {
+      try {
+        await cleanup();
+        retired.delete(cleanup);
+      } catch {
+        console.error("Device shutdown failed.");
+      }
+    });
+    await Promise.all([
+      ...retries,
+      session.phone?.cleanup(idle).catch(() => console.error("Device shutdown failed.")),
+    ]);
+  }
+  pi.on("session_shutdown", async () => {
+    clearInterval(timer);
+    await cleanupPhones();
+  });
   let breaker = turnBreaker();
   pi.on("agent_start", (_event, ctx) => {
     approvals.clear();
+    session.phone?.clear();
     breaker = turnBreaker();
     session.approver.start(ctx);
   });
-  pi.on("tool_result", (event) => {
+  pi.on("tool_result", async (event) => {
     const tool = browserTool(event.toolName);
     if (tool) session.browser.observe(event, tool);
+    if (hostPrefix.test(event.toolName))
+      await session.phone?.observe(event, event.toolName.replace(hostPrefix, ""));
   });
   sandboxTools(pi, import.meta.dirname);
   trustedTools(pi, import.meta.dirname, root, undefined, (ctx) => session.approver.beginDue(ctx));
   calendar(pi);
-  pi.on("session_start", (_event, ctx) => {
+  pi.on("session_start", async (_event, ctx) => {
     sessionCtx = ctx;
     quietSince = Date.now();
     settled = false;
     clearInterval(timer);
-    timer = setInterval(endWhenIdle, 10_000).unref();
+    timer = setInterval(() => {
+      endWhenIdle();
+      try {
+        if ((session.phone || retired.size) && ctx.isIdle() && !ctx.hasPendingMessages())
+          void cleanupPhones(true);
+      } catch {
+        clearInterval(timer);
+      }
+    }, 10_000).unref();
     approvals.clear();
+    const previous = session.phone;
     session = startSession();
-    pi.setActiveTools(pi.getActiveTools().filter((name) => !concealed.includes(name)));
+    if (previous) {
+      try {
+        await previous.cleanup();
+      } catch {
+        retired.add(previous.cleanup);
+        console.error("Device shutdown failed.");
+      }
+    }
+    if (root && profile) {
+      const config = await workspaceConfig(root).catch((error) => {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT")
+          console.error("Cannot load agent.yaml. Phone access is disabled.");
+      });
+      if (config) {
+        const grants = personaDevices(config, basename(cwd));
+        if (grants.size) {
+          session.phone = createPhone(grants, root, basename(cwd), session.approver);
+          registerPhone(pi, grants, (id, args) => {
+            if (!session.phone) throw new Error("No device grant.");
+            return session.phone.execute(id, args);
+          });
+        }
+      }
+    }
+    const active = pi
+      .getActiveTools()
+      .filter((name) => !concealed.includes(name) && name !== "phone");
+    if (session.phone) active.push("phone");
+    pi.setActiveTools(active);
   });
   pi.on("tool_call", async (event, ctx) => {
     let decision = "blocked",
@@ -235,6 +304,7 @@ export default function gate(pi: ExtensionAPI, judge?: Judge, readVersion = harn
     let reviewed: Rule[4], rationale: string | undefined;
     let change: Change | undefined;
     let expected: boolean | undefined;
+    let approvePhone: ((id: string) => void) | undefined;
     const stopped = "This turn was stopped because too many calls were held.";
     try {
       const stale = checkVersion();
@@ -243,6 +313,13 @@ export default function gate(pi: ExtensionAPI, judge?: Judge, readVersion = harn
       const args = parse(v.record(v.string(), v.unknown()), event.input, "arguments");
       const name = event.toolName;
       const tool = browserTool(name);
+      const hostTool = hostPrefix.test(name) ? name.replace(hostPrefix, "") : "";
+      let phoneRule: Rule | undefined;
+      if (!turn.stopped && !stale && name === "phone") {
+        const phone = await current.phone?.decide(args, ctx);
+        phoneRule = phone?.rule ?? ["block", "No device grant."];
+        approvePhone = phone?.approve;
+      }
       const table: Rule | undefined = turn.stopped
         ? ["block", stopped]
         : stale
@@ -251,13 +328,15 @@ export default function gate(pi: ExtensionAPI, judge?: Judge, readVersion = harn
             ? ["block", "Skills can only change in an owner conversation in a persona session."]
             : tool
               ? await current.browser.decide(tool, args, ctx)
-              : decide(
+              : (phoneRule ??
+                current.phone?.hostDecision(hostTool, args) ??
+                decide(
                   name,
                   args,
                   hostPrefix.test(name) && name.replace(hostPrefix, "") === "t3_thread_send"
                     ? await readPeers()
                     : [],
-                );
+                ));
       if (!table && isSkillTool(name)) change = skillChange(name, args);
       const [action, reason, description, detail, review] =
         table ??
@@ -279,7 +358,7 @@ export default function gate(pi: ExtensionAPI, judge?: Judge, readVersion = harn
         review === "deny" && action === "block"
           ? "This call was rejected as too dangerous to offer for approval."
           : reason;
-      if (tool || !table) auditRule = reason;
+      if (tool || phoneRule || !table) auditRule = reason;
       if (action === "allow") decision = "allowed";
       if (action === "ask" && !ctx.hasUI)
         rule = "This call needs the owner's approval, and the owner is not present.";
@@ -309,7 +388,7 @@ export default function gate(pi: ExtensionAPI, judge?: Judge, readVersion = harn
       }
     } catch (e) {
       rule =
-        e instanceof SkillError
+        e instanceof SkillError || e instanceof PhoneError
           ? e.message
           : "Gate failed. Ask the owner to check the gate configuration.";
     }
@@ -352,6 +431,9 @@ export default function gate(pi: ExtensionAPI, judge?: Judge, readVersion = harn
           "\nDo not bypass this through a workaround or indirect execution. Continue with a safer alternative and complete unaffected work. Report what remains blocked and why.";
       return { block: true, reason: rule };
     }
+    approvePhone?.(event.toolCallId);
+    if (hostPrefix.test(event.toolName) && event.toolName.replace(hostPrefix, "") === "device_open")
+      current.phone?.opened(event.toolCallId, event.input);
     if (change) approvals.set(event.toolCallId, { change, expected });
   });
 }

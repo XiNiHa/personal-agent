@@ -50,41 +50,80 @@ export const PersonaName = v.pipe(
   v.regex(/^[a-z0-9][a-z0-9-]*$/, "Invalid persona name"),
   v.check((name) => name !== "shared", "Invalid persona name"),
 );
+const DeviceName = v.pipe(v.string(), v.regex(/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/));
+export const PackageName = v.pipe(
+  v.string(),
+  v.regex(/^[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)*$/),
+);
+const AppEntry = v.pipe(
+  v.string(),
+  v.check((entry) => {
+    const [pkg, activity, ...rest] = entry.split("/");
+    return (
+      v.is(PackageName, pkg) &&
+      !rest.length &&
+      (activity === undefined || /^\.?[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*$/.test(activity))
+    );
+  }),
+);
 const PersonaConfig = v.nullable(
   v.looseObject({
+    devices: v.optional(v.record(DeviceName, v.strictObject({ apps: v.array(AppEntry) }))),
     calendar: v.optional(v.object({ read_without_asking: v.optional(v.array(v.string())) })),
   }),
 );
-export const Config = v.object({
-  timezone: v.string(),
-  personas: v.optional(
-    v.nullable(
-      v.pipe(
-        v.custom<Record<string, unknown>>(
-          (value) =>
-            typeof value === "object" &&
-            value !== null &&
-            !Array.isArray(value) &&
-            Object.keys(value).every((name) => v.is(PersonaName, name)),
-          "Invalid persona map or persona name",
-        ),
-        v.guard(
-          (value): value is Record<string, v.InferOutput<typeof PersonaConfig>> =>
-            Object.values(value).every((entry) => v.is(PersonaConfig, entry)),
-          "Invalid persona configuration",
+export const Config = v.pipe(
+  v.object({
+    devices: v.optional(
+      v.record(DeviceName, v.nullable(v.strictObject({ id: v.optional(DeviceName) }))),
+    ),
+    timezone: v.string(),
+    personas: v.optional(
+      v.nullable(
+        v.pipe(
+          v.custom<Record<string, unknown>>(
+            (value) =>
+              typeof value === "object" &&
+              value !== null &&
+              !Array.isArray(value) &&
+              Object.keys(value).every((name) => v.is(PersonaName, name)),
+            "Invalid persona map or persona name",
+          ),
+          v.guard(
+            (value): value is Record<string, v.InferOutput<typeof PersonaConfig>> =>
+              Object.values(value).every((entry) => v.is(PersonaConfig, entry)),
+            "Invalid persona configuration",
+          ),
         ),
       ),
     ),
+    gate: v.optional(
+      v.object({
+        model: v.optional(v.pipe(v.string(), v.regex(/^[^/\s]+\/[^\s/]+(?:\/[^\s/]+)*$/))),
+      }),
+    ),
+    language: v.optional(v.string()),
+    secrets: v.optional(v.object({ recipients: v.optional(v.array(v.string())) })),
+  }),
+  v.check(
+    (config) =>
+      Object.values(config.personas ?? {}).every((persona) =>
+        Object.keys(persona?.devices ?? {}).every((key) =>
+          Object.hasOwn(config.devices ?? {}, key),
+        ),
+      ),
+    "Persona references an undefined device",
   ),
-  gate: v.optional(
-    v.object({
-      model: v.optional(v.pipe(v.string(), v.regex(/^[^/\s]+\/[^\s/]+(?:\/[^\s/]+)*$/))),
-    }),
-  ),
-  language: v.optional(v.string()),
-  secrets: v.optional(v.object({ recipients: v.optional(v.array(v.string())) })),
-});
+);
 type WorkspaceConfig = v.InferOutput<typeof Config>;
+export function personaDevices(config: WorkspaceConfig, persona: string) {
+  return new Map(
+    Object.entries(config.personas?.[persona]?.devices ?? {}).map(([name, grant]) => [
+      name,
+      { id: config.devices?.[name]?.id ?? name, apps: grant.apps },
+    ]),
+  );
+}
 const Frontmatter = v.pipe(
   v.object({
     schedule: v.optional(Time),

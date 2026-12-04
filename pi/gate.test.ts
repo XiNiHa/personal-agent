@@ -5,13 +5,14 @@ import type {
   ExtensionToolContext,
 } from "@earendil-works/pi-coding-agent";
 import { mkdtemp, mkdir, rm, readFile, readdir, writeFile, symlink } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { YAML } from "zx";
 import { skillChange, writtenSkills } from "./skill-tools.ts";
 import { modelJudge } from "./judge.ts";
+import { PhoneError, phoneSession } from "./phone.ts";
 import gate, { decide } from "./gate.ts";
 import { cliArgs } from "./trusted-tools.ts";
 
@@ -823,4 +824,171 @@ test("skill approval binds each judged document and draft to its own execution",
   assert.equal(await call("remove", { name: "fixture" }, "remove_skill"), undefined);
   await execute("remove", { name: "fixture" }, "remove_skill");
   assert.deepEqual(await readdir(skills), []);
+});
+
+test("only a persona with a device grant activates phone and auto-allows its host open", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "gate-device-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await mkdir(join(root, ".state"));
+  const cfg = {
+    timezone: "UTC",
+    devices: { handset: null },
+    personas: { worker: { devices: { handset: { apps: ["com.example.chat"] } } }, guest: null },
+  };
+  await writeFile(join(root, "agent.yaml"), JSON.stringify(cfg));
+  const env = process.env;
+  const oldHome = env.HOME;
+  env.HOME = root;
+  t.after(() => {
+    if (oldHome === undefined) delete env.HOME;
+    else env.HOME = oldHome;
+  });
+  t.mock.property(process, "env", {
+    ...env,
+    PERSONAL_AGENT_SESSION_ROOT: root,
+  });
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const base = join(root, ".t3/userdata/device");
+  const dir = join(base, "targets/session");
+  const entry = join(
+    root,
+    ".t3/tools/agent-device/test/node_modules/agent-device/bin/agent-device.mjs",
+  );
+  const config = join(base, "hosts/local.json");
+  for (const path of [dir, dirname(entry), dirname(config)]) await mkdir(path, { recursive: true });
+  await writeFile(entry, "process.exit(1)");
+  await writeFile(config, "{}");
+  await writeFile(
+    join(dir, "agent-device-launcher.mjs"),
+    "const entry = " + JSON.stringify(entry) + ";",
+  );
+  const result = {
+    device: { hostId: "local", platform: "android", id: "serial", name: "handset", booted: true },
+    agentDevice: {
+      session: "session",
+      command: join(dir, "agent-device"),
+      targetArgs: [
+        "--platform",
+        "android",
+        "--serial",
+        "serial",
+        "--config",
+        config,
+        "--session",
+        "session",
+      ],
+    },
+  };
+  for (const persona of ["worker", "guest", ""]) {
+    const cwd = persona ? join(root, "personas", persona) : root;
+    t.mock.method(process, "cwd", () => cwd);
+    const handlers = new Map<
+      string,
+      (event: unknown, ctx: unknown) => Promise<{ block: boolean } | undefined>
+    >();
+    const registered: ToolDefinition[] = [];
+    let active: string[] = [];
+    let closeAttempts = 0;
+    const errors = t.mock.method(console, "error", () => {});
+    gate(
+      {
+        registerTool(tool: ToolDefinition) {
+          registered.push(tool);
+        },
+        getActiveTools: () => active,
+        setActiveTools(names: string[]) {
+          active = names;
+        },
+        on(
+          name: string,
+          cb: (event: unknown, ctx: unknown) => Promise<{ block: boolean } | undefined>,
+        ) {
+          handlers.set(name, cb);
+        },
+      } as unknown as ExtensionAPI,
+      undefined,
+      () => "version",
+      (grants, workspace, name, judge) =>
+        phoneSession(grants, workspace, name, judge, async (_target, args) => {
+          if (args[0] === "close" && ++closeAttempts >= 3) return;
+          throw new PhoneError("Device command failed. Read the screen or reopen the device.");
+        }),
+    );
+    const ctx = {
+      hasUI: false,
+      isIdle() {
+        throw new Error("Session replaced");
+      },
+    };
+    await handlers.get("session_start")!({}, ctx);
+    assert.equal(
+      registered.some((tool) => tool.name === "phone"),
+      persona === "worker",
+    );
+    assert.equal(active.includes("phone"), persona === "worker");
+    const invoke = (tool: string, input: object) =>
+      handlers.get("tool_call")!(
+        { toolName: "mcp__t3-code__" + tool, toolCallId: "call", input },
+        ctx,
+      );
+    assert.equal(
+      (await invoke("device_open", { deviceId: "handset", hostId: "local" }))?.block,
+      persona === "worker" ? undefined : true,
+    );
+    for (const tool of ["device_list", "device_screenshot", "device_close"])
+      assert.equal((await invoke(tool, { deviceId: "handset" }))?.block, true);
+    if (persona === "worker") {
+      const phone = registered.find((tool) => tool.name === "phone")!;
+      assert.ok(phone.description.endsWith("\n- handset (device id handset): com.example.chat"));
+      for (const field of Object.values(
+        (phone.parameters as { properties: Record<string, { description: string }> }).properties,
+      ))
+        assert.ok(field.description);
+      const observe = (structuredContent: unknown) =>
+        handlers.get("tool_result")!(
+          { toolName: "mcp__t3-code__device_open", toolCallId: "call", structuredContent },
+          ctx,
+        );
+      const read = () =>
+        handlers.get("tool_call")!(
+          { toolName: "phone", toolCallId: "read", input: { device: "handset", action: "read" } },
+          ctx,
+        );
+      await observe(result);
+      assert.deepEqual(await read(), {
+        block: true,
+        reason: "Device command failed. Read the screen or reopen the device.",
+      });
+      assert.equal(
+        (await invoke("device_close", { deviceId: "serial", shutdown: false }))?.block,
+        true,
+      );
+      assert.equal(await invoke("device_open", { deviceId: "handset" }), undefined);
+      await observe({});
+      assert.deepEqual(await read(), { block: true, reason: "Open the granted device first." });
+      assert.equal(await invoke("device_open", { deviceId: "handset" }), undefined);
+      await observe(result);
+      const close = () => invoke("device_close", { deviceId: "serial", shutdown: true });
+      assert.equal(await close(), undefined);
+      const idleCtx = { ...ctx, isIdle: () => true, hasPendingMessages: () => false };
+      await handlers.get("session_start")!({}, idleCtx);
+      assert.equal(closeAttempts, 1);
+      assert.deepEqual(await read(), { block: true, reason: "Open the granted device first." });
+      assert.equal((await close())?.block, true);
+
+      await writeFile(join(root, "agent.yaml"), "[");
+      await handlers.get("session_start")!({}, idleCtx);
+      assert.ok(errors.mock.calls.some((call) => String(call.arguments[0]).includes("agent.yaml")));
+      assert.equal(active.includes("phone"), false);
+      assert.equal((await invoke("device_open", { deviceId: "handset" }))?.block, true);
+      t.mock.timers.tick(10_000);
+      assert.equal(closeAttempts, 2);
+      await handlers.get("session_shutdown")!({}, idleCtx);
+      assert.equal(closeAttempts, 3);
+      await writeFile(join(root, "agent.yaml"), JSON.stringify(cfg));
+    }
+    await handlers.get("session_shutdown")!({}, ctx);
+    assert.equal(closeAttempts, persona === "worker" ? 3 : 0);
+    errors.mock.restore();
+  }
 });
