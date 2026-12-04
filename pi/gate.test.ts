@@ -889,6 +889,7 @@ test("only a persona with a device grant activates phone and auto-allows its hos
     const registered: ToolDefinition[] = [];
     let active: string[] = [];
     let closeAttempts = 0;
+    const poke = t.mock.fn(async () => {});
     const errors = t.mock.method(console, "error", () => {});
     gate(
       {
@@ -908,18 +909,18 @@ test("only a persona with a device grant activates phone and auto-allows its hos
       } as unknown as ExtensionAPI,
       undefined,
       () => "version",
-      (grants, workspace, name, judge) =>
-        phoneSession(grants, workspace, name, judge, async (_target, args) => {
+      (grants, workspace, name, judge) => ({
+        ...phoneSession(grants, workspace, name, judge, async (_target, args) => {
           if (args[0] === "close" && ++closeAttempts >= 3) return;
           throw new PhoneError("Device command failed. Read the screen or reopen the device.");
         }),
+        keepAwake: poke,
+      }),
     );
     const ctx = {
       sessionManager: { getBranch: () => [] },
       hasUI: false,
-      isIdle() {
-        throw new Error("Session replaced");
-      },
+      isIdle: () => false,
     };
     await handlers.get("session_start")!({}, ctx);
     assert.equal(
@@ -946,6 +947,8 @@ test("only a persona with a device grant activates phone and auto-allows its hos
     for (const tool of ["device_list", "device_screenshot", "device_close"])
       assert.equal((await invoke(tool, { deviceId: "handset" }))?.block, true);
     if (persona === "worker") {
+      t.mock.timers.tick(10_000);
+      assert.equal(poke.mock.callCount(), 1);
       const phone = registered.find((tool) => tool.name === "phone")!;
       assert.ok(phone.description.endsWith("\n- handset (device id handset): com.example.chat"));
       for (const field of Object.values(

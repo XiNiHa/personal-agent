@@ -12,10 +12,12 @@ import { promisify } from "node:util";
 import * as v from "valibot";
 import { parse } from "../tools/lib/parse.ts";
 import { PackageName, type personaDevices } from "../tools/lib/workspace.ts";
+import { adbShell } from "./adb.ts";
 import { markPoint, maxPngBytes } from "./png-mark.ts";
 import { appRules } from "./judge-input.ts";
 import type { judgeSession, Rule } from "./judge.ts";
 
+const keepAwakeCommand = "dumpsys power | grep mWakefulness=Awake >/dev/null && input keyevent 0";
 const word = v.pipe(v.string(), v.regex(/^[a-zA-Z0-9][\w.-]*$/));
 const openResult = v.object({
   device: v.object({
@@ -176,6 +178,11 @@ const request = v.union([
     url: v.pipe(v.string(), v.url(), v.regex(/^[a-z][a-z0-9+.-]*:/i)),
   }),
   v.strictObject({ device, action: gesture, ref }),
+  v.strictObject({
+    device,
+    action: v.literal("press"),
+    refs: v.pipe(v.array(ref), v.minLength(2), v.maxLength(16)),
+  }),
   v.strictObject({ device, action: gesture, x: integer, y: integer }),
   v.strictObject({ device, action: v.literal("type"), text: v.string() }),
   v.strictObject({ device, action: v.literal("fill"), ref, text: v.string() }),
@@ -195,6 +202,7 @@ function actionArgs(a: Request, physical: boolean) {
       return ["open", a.app, ...(physical ? ["--no-test-ime"] : []), "--", a.url];
     case "press":
     case "longpress":
+      if ("refs" in a) return ["press", "--settle", a.refs.join(",")];
       return [a.action, "--settle", ...("ref" in a ? [a.ref] : [String(a.x), String(a.y)])];
     case "fill":
       return ["fill", "--settle", "--", a.ref, a.text];
@@ -328,6 +336,7 @@ type Bound = {
   target: Target;
   last: number;
   pending?: Promise<void>;
+  released?: boolean;
   detached?: boolean;
   startAttempted?: boolean;
   openedApp?: string;
@@ -357,6 +366,7 @@ export function phoneSession(
   command = cli,
   bind = deviceBinding,
   temp = privateTemp,
+  shell: (serial: string, command: string) => Promise<unknown> = adbShell,
 ) {
   async function run(target: Target, args: string[], takeOver = false) {
     try {
@@ -378,6 +388,7 @@ export function phoneSession(
     }
   }
   const devices = new Map<string, Bound>();
+  const poking = new Set<string>();
   const shown = new Set<string>();
   const state = async (d: Bound): Promise<App> => {
     const { package: pkg, activity } = parse(
@@ -388,6 +399,7 @@ export function phoneSession(
     return { package: pkg, activity };
   };
   async function release(d: Bound, apps: string[]) {
+    d.released = true;
     try {
       if (listed(await state(d), apps)) await run(d.target, ["home"]);
       await run(d.target, ["close", helper]);
@@ -517,6 +529,7 @@ export function phoneSession(
   }
   async function shutdown(name: string, d: Bound): Promise<void> {
     if (devices.get(name) !== d) return;
+    d.released = true;
     if (d.pending) {
       await d.pending;
       return shutdown(name, d);
@@ -547,6 +560,22 @@ export function phoneSession(
   }
   return {
     hostDecision,
+    async keepAwake() {
+      await Promise.all(
+        [...new Set(devices.values())].map(async (d) => {
+          const { physical, serial } = d.target;
+          if (!physical || d.detached || d.released || poking.has(serial)) return;
+          poking.add(serial);
+          try {
+            await shell(serial, keepAwakeCommand);
+          } catch {
+            // A disconnected phone can be tried again on the next tick.
+          } finally {
+            poking.delete(serial);
+          }
+        }),
+      );
+    },
     opened(id: string, args: unknown) {
       const grant = grantedOpen(args);
       if (grant) opens.set(id, grant);
@@ -612,16 +641,23 @@ export function phoneSession(
       const free = ["open", "url", "close", "home", "back"].includes(a.action);
       const app = free ? undefined : await state(d);
       const screen = d.screen;
-      const line =
-        "ref" in a && app && screen && same(app, screen.app) ? screen.refs.get(a.ref) : undefined;
-      if ("ref" in a && !line)
-        return { rule: ["block", "Read the screen first and use a ref it showed."] };
       const { device: name, ...fields } = a;
+      const keys = "refs" in a ? a.refs : "ref" in a ? [a.ref] : undefined;
+      let judgedFields: object = fields;
+      if (keys) {
+        const lines: string[] = [];
+        for (const key of keys) {
+          const line = app && screen && same(app, screen.app) && screen.refs.get(key);
+          if (!line) return { rule: ["block", "Read the screen first and use a ref it showed."] };
+          lines.push(line);
+        }
+        judgedFields = "refs" in a ? { ...fields, refs: lines } : { ...fields, ref: lines[0] };
+      }
       const call = {
         tool: "phone",
         device: name,
         app: a.action === "url" ? { package: a.app } : app,
-        arguments: line ? { ...fields, ref: line } : fields,
+        arguments: judgedFields,
       };
       const unlisted = app && !listed(app, grant.apps);
       let rule: Rule;
@@ -667,7 +703,7 @@ export function phoneSession(
             throw changed();
           if (
             (capturedText === undefined && app && !same(app, await state(d))) ||
-            ("ref" in a && screen !== d.screen)
+            (keys && screen !== d.screen)
           )
             throw screenChanged();
           d.screen = undefined;
@@ -677,6 +713,7 @@ export function phoneSession(
             const takeOver = !d.startAttempted;
             d.startAttempted = true;
             await run(d.target, actionArgs(a, true), takeOver);
+            d.released = false;
             d.openedApp = a.app;
           } else if (a.action !== "read" && a.action !== "screenshot")
             await run(d.target, actionArgs(a, d.target.physical));
@@ -735,7 +772,7 @@ export function registerPhone(
     name: "phone",
     label: "Phone",
     description: [
-      "Use an app on a phone the owner set up for you. Open the phone first with the host's `device_open`, giving its device id from the list below. Then start with `open` and one of that phone's apps. Every action answers with the screen as it is afterwards, one element per line; `press`, `longpress` and `fill` take the ref at the start of a line of the latest screen. `url` hands a link to one of the apps. `read` shows the screen again and `screenshot` adds a picture of it. You see and touch only the listed apps and screens: from anywhere else, use `back` or `home`, or ask the owner. Press at `x` and `y` only for something the screen text does not list; take a `screenshot` first to find it. When your turn ends the tool lets go of the phone, and an emulator also turns off, so open the phone again in a later turn. If the host answers that there is no such device, call the host's `device_list`: an emulator that is already on is listed under another id, and you open that one.",
+      "Use an app on a phone the owner set up for you. Open the phone first with the host's `device_open`, giving its device id from the list below. Then start with `open` and one of that phone's apps. Every action answers with the screen as it is afterwards, one element per line; `press`, `longpress` and `fill` take the ref at the start of a line of the latest screen. To press several keys of one pad in a row, such as the digits of an amount, give `press` their refs in order as `refs` instead of `ref`. They are judged once and pressed without reading the screen in between, so a key that leaves the screen can only be the last. `url` hands a link to one of the apps. `read` shows the screen again and `screenshot` adds a picture of it. You see and touch only the listed apps and screens: from anywhere else, use `back` or `home`, or ask the owner. Press at `x` and `y` only for something the screen text does not list; take a `screenshot` first to find it. When your turn ends the tool lets go of the phone, and an emulator also turns off, so open the phone again in a later turn. If the host answers that there is no such device, call the host's `device_list`: an emulator that is already on is listed under another id, and you open that one.",
       ...([...grants.values()].some((g) => g.ask)
         ? [
             "\nA phone marked as the owner's own is the one they carry. The host lists it only while the owner has it connected, so when it is missing, ask them to turn on wireless debugging. Every `device_open` of it asks the owner, and a scheduled run cannot open it. It has to be unlocked. On it `close` leaves the app running and goes to the home screen.",
@@ -777,6 +814,11 @@ export function registerPhone(
         },
         app: { description: "A listed app's package, for open and url", type: "string" },
         url: { description: "The link to open", type: "string" },
+        refs: {
+          type: "array",
+          items: { type: "string" },
+          description: "Two to sixteen refs from the latest screen, pressed in order",
+        },
         ref: { description: "An element ref from the latest screen", type: "string" },
         text: { description: "Text to enter", type: "string" },
         direction: {

@@ -249,6 +249,33 @@ test("phone decisions, filtered frames, one-call permissions and shutdown", asyn
       '@e2~s3 [input] "Password field" [editable]',
     ].join("\n"),
   });
+  const refs = ["@e9~s3", "@e1~s3", "@e9~s3"];
+  for (const invalid of [[], refs.slice(0, 1), Array(17).fill(refs[0])])
+    assert.equal((await decide("press", { refs: invalid })).rule[0], "block");
+  assert.equal((await decide("longpress", { refs })).rule[0], "block");
+  assert.deepEqual((await decide("press", { refs: [refs[0], "@e999"] })).rule, [
+    "block",
+    "Read the screen first and use a ref it showed.",
+  ]);
+  assert.equal((await decide("press", { refs: Array(16).fill(refs[0]) })).rule[0], "allow");
+  const beforeBatch = judged.length;
+  await execute("press", { refs });
+  assert.equal(judged.length, beforeBatch + 1);
+  assert.deepEqual(JSON.parse(judged.at(-1)!).call.arguments, {
+    action: "press",
+    refs: ["@e9~s3 [icon]", "@e1~s3 " + button, "@e9~s3 [icon]"],
+  });
+  assert.deepEqual(
+    calls.find((args) => args[0] === "press"),
+    ["press", "--settle", refs.join(",")],
+  );
+  const batch = await decide("press", { refs });
+  batch.approve!("batch");
+  await execute("read");
+  await assert.rejects(
+    session.execute("batch", { device: "work", action: "press", refs }),
+    /screen changed/,
+  );
   await decide("press", { ref: "@e5~s3" });
   assert.equal(JSON.parse(judged.at(-1)!).call.arguments.ref, "@e5~s3 [row] > " + button);
   assert.doesNotMatch(JSON.stringify(rendered), /hidden|overlay/);
@@ -670,4 +697,67 @@ test("owner's phone approvals, session handoff, keyboard restoration and release
   await session.cleanup();
   assert.deepEqual(calls, []);
   assert.equal((await decide("read")).rule[0], "block");
+});
+
+test("keep-awake follows physical bindings, skips releases and coalesces ticks", async () => {
+  const grants = new Map(
+    ["phone", "alias", "emulator"].map((name) => [
+      name,
+      { id: name === "alias" ? "phone" : name, apps: [], ask: name !== "emulator" },
+    ]),
+  );
+  const pokes: string[][] = [];
+  const poke = Promise.withResolvers<void>();
+  const releasing = Promise.withResolvers<void>();
+  const session = phoneSession(
+    grants,
+    "",
+    "worker",
+    judgeSession(async () => ""),
+    async () => releasing.promise,
+    async (_raw, id, physical) => ({
+      physical,
+      serial: id,
+      entry: "",
+      targetArgs: ["--platform", "android", "--serial", id, "--config", "config", "--session", id],
+    }),
+    undefined,
+    async (serial, command) => {
+      pokes.push([serial, command]);
+      await poke.promise;
+    },
+  );
+  async function bind(id: string) {
+    session.opened(id, { deviceId: id });
+    await session.observe(
+      { toolCallId: id, structuredContent: {} } as ToolResultEvent,
+      "device_open",
+    );
+  }
+  await bind("emulator");
+  await session.keepAwake();
+  assert.deepEqual(pokes, []);
+  await bind("phone");
+  const first = session.keepAwake();
+  await session.keepAwake();
+  assert.deepEqual(pokes, [
+    ["phone", "dumpsys power | grep mWakefulness=Awake >/dev/null && input keyevent 0"],
+  ]);
+  poke.reject(new Error("Disconnected"));
+  await first;
+  await session.keepAwake();
+  assert.equal(pokes.length, 2);
+  await session.observe(
+    { input: { deviceId: "phone" } } as unknown as ToolResultEvent,
+    "device_close",
+  );
+  await session.keepAwake();
+  assert.equal(pokes.length, 2);
+  await bind("phone");
+  const closing = session.cleanup();
+  await session.keepAwake();
+  releasing.resolve();
+  await closing;
+  await session.keepAwake();
+  assert.equal(pokes.length, 2);
 });

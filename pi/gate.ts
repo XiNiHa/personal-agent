@@ -253,6 +253,7 @@ export default function gate(
     settled = false;
     clearInterval(timer);
     timer = setInterval(() => {
+      void session.phone?.keepAwake();
       endWhenIdle();
       try {
         if ((session.phone || retired.size) && ctx.isIdle() && !ctx.hasPendingMessages())
