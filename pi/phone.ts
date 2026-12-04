@@ -41,6 +41,21 @@ const openResult = v.object({
   }),
 });
 const hostArgs = { deviceId: v.string(), hostId: v.optional(v.literal("local")) };
+const listArgs = v.strictObject({ hostId: hostArgs.hostId });
+const listResult = v.object({
+  devices: v.array(
+    v.object({
+      hostId: v.string(),
+      id: v.string(),
+      platform: v.string(),
+      name: v.string(),
+      booted: v.boolean(),
+      version: v.optional(v.string()),
+      physical: v.optional(v.boolean()),
+    }),
+  ),
+  open: v.array(v.object({ hostId: v.string(), deviceId: v.string() })),
+});
 const openArgs = v.strictObject(hostArgs);
 const closeArgs = v.strictObject({ ...hostArgs, shutdown: v.optional(v.boolean()) });
 
@@ -114,7 +129,10 @@ async function cli(target: Target, args: string[]): Promise<unknown> {
           error: { code },
         } = parse(failure, decoded, "device failure");
         if (code === "DEVICE_IN_USE")
-          throw new DeviceInUse("Device in use by another session.", { cause: error });
+          throw new DeviceInUse(
+            "Another session holds this phone, most likely one that ended without releasing it. Turn it off with the host's `device_close`, giving its running id and `shutdown: true`, and open it again. A conversation that was still using it will have to open it again too.",
+            { cause: error },
+          );
         if (code === "SESSION_NOT_FOUND")
           throw new SessionMissing("No open device session.", { cause: error });
       }
@@ -337,13 +355,42 @@ export function phoneSession(
     frame(await run(d.target, ["snapshot"]), app.package, false).text;
   const permits = new Map<string, { args: string; execute: () => Promise<Content[]> }>();
   const opens = new Map<string, string>();
+  const grantedIds = new Set([...grants.values()].map((grant) => grant.id));
+  const serials = new Map<string, string>();
+  function grantedOpen(args: unknown) {
+    if (!v.is(openArgs, args)) return;
+    return grantedIds.has(args.deviceId) ? args.deviceId : serials.get(args.deviceId);
+  }
+  function observeList(event: ToolResultEvent) {
+    serials.clear();
+    try {
+      if (event.isError) throw new PhoneError("Device list failed.");
+      const raw = JSON.parse(event.content.find((part) => part.type === "text")?.text ?? "null");
+      const list = parse(listResult, raw, "device list");
+      const visible = list.devices.filter(
+        (entry) =>
+          entry.hostId === "local" &&
+          entry.platform === "android" &&
+          (grantedIds.has(entry.name) || grantedIds.has(entry.id)),
+      );
+      for (const entry of visible)
+        if (entry.booted && grantedIds.has(entry.name)) serials.set(entry.id, entry.name);
+      const open = list.open.filter(
+        (entry) => entry.hostId === "local" && visible.some((item) => item.id === entry.deviceId),
+      );
+      return { content: [text(JSON.stringify({ devices: visible, open }))], details: {} };
+    } catch {
+      return {
+        content: [text("Cannot read the granted device list.")],
+        details: {},
+        isError: true,
+      };
+    }
+  }
   function hostDecision(tool: string, args: unknown): Rule | undefined {
-    if (
-      tool === "device_open" &&
-      v.is(openArgs, args) &&
-      [...grants.values()].some((g) => g.id === args.deviceId)
-    )
-      return ["allow", "Granted Android device"];
+    if (tool === "device_list" && grantedIds.size && v.is(listArgs, args))
+      return ["allow", "List granted Android devices"];
+    if (tool === "device_open" && grantedOpen(args)) return ["allow", "Granted Android device"];
     if (
       tool === "device_close" &&
       v.is(closeArgs, args) &&
@@ -367,20 +414,24 @@ export function phoneSession(
         if (!(error instanceof SessionMissing)) throw error;
         await run(d.target, ["shutdown"]);
       }
-      for (const [alias, bound] of devices) if (bound === d) devices.delete(alias);
+    } catch (error) {
+      if (!(error instanceof DeviceInUse)) throw error;
     } finally {
       d.pending = undefined;
       finished.resolve();
     }
+    for (const [alias, bound] of devices) if (bound === d) devices.delete(alias);
   }
   return {
     hostDecision,
     opened(id: string, args: unknown) {
-      if (v.is(openArgs, args) && hostDecision("device_open", args)) opens.set(id, args.deviceId);
+      const grant = grantedOpen(args);
+      if (grant) opens.set(id, grant);
     },
     async observe(event: ToolResultEvent, tool: string) {
       const id = opens.get(event.toolCallId);
       opens.delete(event.toolCallId);
+      if (tool === "device_list") return observeList(event);
       if (event.isError) return;
       if (tool === "device_close" && v.is(closeArgs, event.input)) {
         for (const [name, d] of devices)
@@ -416,7 +467,7 @@ export function phoneSession(
       const distinct = new Map([...devices].map(([name, d]) => [d, name]));
       const results = await Promise.allSettled(
         [...distinct].map(async ([d, name]) => {
-          if (!idle || (!d.pending && Date.now() - d.last >= 600_000)) await shutdown(name, d);
+          if (!idle || (!d.pending && Date.now() - d.last >= 15_000)) await shutdown(name, d);
         }),
       );
       for (const result of results) if (result.status === "rejected") throw result.reason;
@@ -551,7 +602,7 @@ export function registerPhone(
     name: "phone",
     label: "Phone",
     description: [
-      "Use an app on a phone the owner set up for you. Open the phone first with the host's `device_open`, giving its device id from the list below. Then start with `open` and one of that phone's apps. Every action answers with the screen as it is afterwards, one element per line; `press`, `longpress` and `fill` take the ref at the start of a line of the latest screen. `url` hands a link to one of the apps. `read` shows the screen again and `screenshot` adds a picture of it. You see and touch only the listed apps and screens: from anywhere else, use `back` or `home`, or ask the owner. Press at `x` and `y` only for something the screen text does not list; take a `screenshot` first to find it. A phone turns itself off after ten minutes without use.",
+      "Use an app on a phone the owner set up for you. Open the phone first with the host's `device_open`, giving its device id from the list below. Then start with `open` and one of that phone's apps. Every action answers with the screen as it is afterwards, one element per line; `press`, `longpress` and `fill` take the ref at the start of a line of the latest screen. `url` hands a link to one of the apps. `read` shows the screen again and `screenshot` adds a picture of it. You see and touch only the listed apps and screens: from anywhere else, use `back` or `home`, or ask the owner. Press at `x` and `y` only for something the screen text does not list; take a `screenshot` first to find it. A phone turns itself off when your turn ends, so open it again in a later turn. If the host answers that there is no such device, the phone is already on: call the host's `device_list` and open the id it shows for that phone.",
       ...[...grants].map(
         ([name, grant]) => `- ${name} (device id ${grant.id}): ${grant.apps.join(", ")}`,
       ),

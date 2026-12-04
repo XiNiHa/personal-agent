@@ -935,6 +935,13 @@ test("only a persona with a device grant activates phone and auto-allows its hos
       (await invoke("device_open", { deviceId: "handset", hostId: "local" }))?.block,
       persona === "worker" ? undefined : true,
     );
+    for (const args of [{}, { hostId: "local" }])
+      assert.equal(
+        (await invoke("device_list", args))?.block,
+        persona === "worker" ? undefined : true,
+      );
+    for (const args of [{ hostId: "remote" }, { extra: true }])
+      assert.equal((await invoke("device_list", args))?.block, true);
     for (const tool of ["device_list", "device_screenshot", "device_close"])
       assert.equal((await invoke(tool, { deviceId: "handset" }))?.block, true);
     if (persona === "worker") {
@@ -954,6 +961,61 @@ test("only a persona with a device grant activates phone and auto-allows its hos
           { toolName: "phone", toolCallId: "read", input: { device: "handset", action: "read" } },
           ctx,
         );
+      assert.match(phone.description, /when your turn ends/);
+      assert.match(phone.description, /device_list/);
+      const serial = { deviceId: "serial" };
+      const list = (value: string, isError = false) =>
+        handlers.get("tool_result")!(
+          {
+            toolName: "mcp__t3-code__device_list",
+            toolCallId: "list",
+            content: [{ type: "text", text: value }],
+            isError,
+          },
+          ctx,
+        );
+      const device = result.device;
+      const open = { hostId: "local", deviceId: "serial" };
+      const foreign = { ...device, name: "other", id: "foreign" };
+      const devices = [
+        device,
+        foreign,
+        { ...device, hostId: "remote" },
+        { ...device, platform: "ios" },
+      ];
+      const listed = JSON.stringify({
+        devices,
+        hosts: ["remote"],
+        open: [open, { ...open, deviceId: "foreign" }],
+      });
+      assert.equal((await invoke("device_open", serial))?.block, true);
+      const filteredList = (await list(listed)) as unknown as {
+        content: { type: string; text: string }[];
+      };
+      assert.equal(filteredList.content.length, 1);
+      assert.deepEqual(JSON.parse(filteredList.content[0].text), {
+        devices: [device],
+        open: [open],
+      });
+      assert.equal((await invoke("device_open", { deviceId: "foreign" }))?.block, true);
+      for (const [value, error] of [
+        [JSON.stringify({ devices: [{ ...device, booted: false }], open: [] }), false],
+        ["invalid private list", false],
+        [listed, true],
+      ] as const) {
+        assert.equal(await invoke("device_open", serial), undefined);
+        const filtered = await list(value, error);
+        if (error || value.startsWith("invalid")) {
+          assert.ok(filtered);
+          assert.doesNotMatch(JSON.stringify(filtered), /private|foreign/);
+        }
+        assert.equal((await invoke("device_open", serial))?.block, true);
+        await list(listed);
+      }
+      assert.equal(await invoke("device_open", serial), undefined);
+      await observe({ ...result, device: { ...device, name: "other" } });
+      assert.deepEqual(await read(), { block: true, reason: "Open the granted device first." });
+      assert.equal(await invoke("device_open", serial), undefined);
       await observe(result);
       assert.deepEqual(await read(), {
         block: true,

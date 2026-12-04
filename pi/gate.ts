@@ -242,7 +242,7 @@ export default function gate(
     const tool = browserTool(event.toolName);
     if (tool) session.browser.observe(event, tool);
     if (hostPrefix.test(event.toolName))
-      await session.phone?.observe(event, event.toolName.replace(hostPrefix, ""));
+      return session.phone?.observe(event, event.toolName.replace(hostPrefix, ""));
   });
   sandboxTools(pi, import.meta.dirname);
   trustedTools(pi, import.meta.dirname, root, undefined, (ctx) => session.approver.beginDue(ctx));
@@ -432,7 +432,11 @@ export default function gate(
       return { block: true, reason: rule };
     }
     approvePhone?.(event.toolCallId);
-    if (hostPrefix.test(event.toolName) && event.toolName.replace(hostPrefix, "") === "device_open")
+    if (
+      decision === "allowed" &&
+      hostPrefix.test(event.toolName) &&
+      event.toolName.replace(hostPrefix, "") === "device_open"
+    )
       current.phone?.opened(event.toolCallId, event.input);
     if (change) approvals.set(event.toolCallId, { change, expected });
   });

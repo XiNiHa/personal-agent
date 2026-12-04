@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import type { ExtensionContext, ToolResultEvent } from "@earendil-works/pi-coding-agent";
 import { JudgeImageUnsupported, judgeSession } from "./judge.ts";
-import { deviceBinding, phoneSession } from "./phone.ts";
+import { DeviceInUse, deviceBinding, phoneSession } from "./phone.ts";
 
 async function fixture(t: TestContext) {
   const root = await mkdtemp(join(tmpdir(), "phone-"));
@@ -112,6 +112,7 @@ test("phone decisions, filtered frames, one-call permissions and shutdown", asyn
     "worker",
   );
   const calls: string[][] = [];
+  let inUse = false;
   let switchOnSnapshot = false;
   const ctx = { sessionManager: { getBranch: () => [] } } as unknown as ExtensionContext;
   const session = phoneSession(
@@ -121,6 +122,7 @@ test("phone decisions, filtered frames, one-call permissions and shutdown", asyn
     judge,
     async (_target, args) => {
       calls.push(args);
+      if (inUse && args[0] === "close") throw new DeviceInUse("Held by another session");
       if (args[0] === "appstate") return front;
       if (args[0] === "screenshot") await writeFile(args[1], pixels);
       if (args[0] === "snapshot") {
@@ -346,9 +348,9 @@ test("phone decisions, filtered frames, one-call permissions and shutdown", asyn
   front = { ...front, package: other, activity: other + ".Private" };
   await assert.rejects(session.execute("once", { device: "work", action: "read" }), /changed/);
   await assert.rejects(session.execute("once", { device: "work", action: "read" }), /approval/);
-  assert.equal((await decide("read")).rule[0], "ask");
   t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
-  t.mock.timers.tick(599_999);
+  assert.equal((await decide("read")).rule[0], "ask");
+  t.mock.timers.tick(14_999);
   await session.cleanup(true);
   assert.equal(
     session.hostDecision("device_close", { deviceId: "serial", shutdown: true })?.[0],
@@ -359,7 +361,11 @@ test("phone decisions, filtered frames, one-call permissions and shutdown", asyn
   assert.deepEqual(calls.at(-1), ["close", "--shutdown"]);
   assert.equal((await decide("read")).rule[0], "block");
   await observe();
+  inUse = true;
   await session.cleanup();
+  const attempts = calls.length;
+  await session.cleanup();
+  assert.equal(calls.length, attempts);
   assert.equal((await decide("read")).rule[0], "block");
 });
 
@@ -404,7 +410,7 @@ test("idle and session shutdown wait for every device after a failure", async (t
         "device_open",
       );
     }
-    t.mock.timers.tick(600_000);
+    t.mock.timers.tick(15_000);
     let finished = false;
     const cleanup = assert.rejects(session.cleanup(idle), /Shutdown failed/).then(() => {
       finished = true;
