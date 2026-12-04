@@ -50,17 +50,29 @@ export const PersonaName = v.pipe(
   v.regex(/^[a-z0-9][a-z0-9-]*$/, "Invalid persona name"),
   v.check((name) => name !== "shared", "Invalid persona name"),
 );
+const PersonaConfig = v.nullable(
+  v.looseObject({
+    calendar: v.optional(v.object({ read_without_asking: v.optional(v.array(v.string())) })),
+  }),
+);
 export const Config = v.object({
   timezone: v.string(),
   personas: v.optional(
     v.nullable(
-      v.custom<Record<string, unknown>>(
-        (value) =>
-          typeof value === "object" &&
-          value !== null &&
-          !Array.isArray(value) &&
-          Object.keys(value).every((name) => v.is(PersonaName, name)),
-        "Invalid persona map or persona name",
+      v.pipe(
+        v.custom<Record<string, unknown>>(
+          (value) =>
+            typeof value === "object" &&
+            value !== null &&
+            !Array.isArray(value) &&
+            Object.keys(value).every((name) => v.is(PersonaName, name)),
+          "Invalid persona map or persona name",
+        ),
+        v.guard(
+          (value): value is Record<string, v.InferOutput<typeof PersonaConfig>> =>
+            Object.values(value).every((entry) => v.is(PersonaConfig, entry)),
+          "Invalid persona configuration",
+        ),
       ),
     ),
   ),

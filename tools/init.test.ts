@@ -104,3 +104,19 @@ test("rejects invalid persona names before creating the workspace", async (t) =>
   }
   await assert.rejects(readFile(root), { code: "ENOENT" });
 });
+
+test("reads optional per-persona calendar settings", async (t) => {
+  const { temp } = await fixture(t);
+  const path = join(temp, "agent.yaml");
+  const personas = {
+    first: null,
+    second: { custom: true, calendar: { read_without_asking: ["fixture-calendar"] } },
+  };
+  await writeFile(path, JSON.stringify({ timezone: "UTC", personas }));
+  assert.deepEqual((await workspaceConfig(temp)).personas, personas);
+  await writeFile(
+    path,
+    "timezone: UTC\npersonas: {first: {calendar: {read_without_asking: true}}}",
+  );
+  await assert.rejects(workspaceConfig(temp), /Invalid persona configuration/);
+});

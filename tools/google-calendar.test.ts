@@ -68,8 +68,8 @@ async function setup(t: test.TestContext, failList = false) {
     let result;
     if (method === "tools/list") {
       if (failList) throw new Error(token);
-      result = { tools: [tool, { ...tool, name: "get_event" }] };
-    } else if (params.name === "get_event") result = complete;
+      result = { tools: [tool, { ...tool, name: "get_event" }, { ...tool, name: "list_events" }] };
+    } else if (params.name === "get_event" && !params.arguments.calendarId) result = complete;
     else if (params.inputResponses) {
       assert.ok(params.requestState === state + params.arguments.label);
       const answer = params.inputResponses.approval;
@@ -106,10 +106,10 @@ async function setup(t: test.TestContext, failList = false) {
   await start!({}, { ...ctx, cwd: root });
   assert.equal(tools.size, 0);
   await start!({}, ctx);
-  const call = (name: string, label: string) =>
+  const call = (name: string, label: string, calendarId?: string) =>
     tools
       .get("mcp__calendar_demo_persona__" + name)!
-      .execute("", { label }, undefined, undefined, ctx);
+      .execute("", { label, calendarId }, undefined, undefined, ctx);
   t.after(() => {
     assert.ok(
       ![token, state].some((s) => JSON.stringify([...notifications, ...dialogs]).includes(s)),
@@ -118,6 +118,7 @@ async function setup(t: test.TestContext, failList = false) {
   });
   return {
     tools,
+    root,
     activeTools: () => active,
     call,
     ctx,
@@ -139,7 +140,7 @@ async function setup(t: test.TestContext, failList = false) {
 test("registers deferred native names and schemas, reads, and batches owner decisions", async (t) => {
   const f = await setup(t);
   const def = f.tools.get("mcp__calendar_demo_persona__create_event")!;
-  assert.equal(f.tools.size, 2);
+  assert.equal(f.tools.size, 3);
   assert.equal(def.exposure, "deferred");
   assert.deepEqual(f.activeTools(), ["read", "tool_search"]);
   assert.equal(def.namespace?.name, "mcp__calendar_demo_persona");
@@ -185,4 +186,31 @@ test("discovery failure leaves a usable session", async (t) => {
   const f = await setup(t, true);
   assert.equal(f.tools.size, 0);
   assert.equal(f.notifications.length, 1);
+});
+
+test("only listed calendar reads skip a recognized confirmation", async (t) => {
+  const f = await setup(t);
+  const config = join(f.root, "agent.yaml");
+  await writeFile(
+    config,
+    "timezone: UTC\npersonas:\n  demo-persona:\n    calendar:\n      read_without_asking: [fixture-calendar, primary]\n",
+  );
+  await f.call("list_events", "read\u202e", "fixture-calendar");
+  f.ctx.hasUI = false;
+  await f.call("get_event", "headless", "fixture-calendar");
+  await f.call("list_events", "default");
+  const once = { action: "accept", content: { choice: "ALLOW_ONCE" } };
+  assert.deepEqual(f.answers, [once, once, once]);
+  assert.deepEqual(f.dialogs, []);
+  f.ctx.hasUI = true;
+  await f.call("list_events", "unlisted", "other-calendar");
+  await f.call("create_event", "write", "fixture-calendar");
+  await writeFile(config, "[");
+  await f.call("list_events", "invalid", "fixture-calendar");
+  assert.deepEqual(
+    f.dialogs,
+    ["unlisted", "write", "invalid"].map(
+      (label) => "Allow this Calendar request once?\nGoogle draft " + label,
+    ),
+  );
 });

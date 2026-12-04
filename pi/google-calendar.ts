@@ -9,7 +9,7 @@ import * as v from "valibot";
 import { credentials } from "../tools/lib/calendar-auth.ts";
 import { request } from "../tools/lib/mcp-stateless.ts";
 import { parse } from "../tools/lib/parse.ts";
-import { nearestWorkspace } from "../tools/lib/workspace.ts";
+import { nearestWorkspace, workspaceConfig } from "../tools/lib/workspace.ts";
 
 const batchWindowMs = 300;
 const listTimeoutMs = 8000;
@@ -31,6 +31,7 @@ const toolList = v.object({
     }),
   ),
 });
+const calendarArgs = v.object({ calendarId: v.nullish(v.string()) });
 const field = v.strictObject({
   type: v.literal("string"),
   enum: v.array(v.string()),
@@ -98,7 +99,7 @@ function confirmationQueue() {
         pending = [];
         dialogs = dialogs
           .then(async () => {
-            // Split large batches so every approved change fits in the visible prompt.
+            // Split large batches so every approved request fits in the visible prompt.
             while (batch.length) {
               const group = [batch.shift()!];
               let body = group[0].message;
@@ -111,8 +112,8 @@ function confirmationQueue() {
               try {
                 allow = await ctx.ui.confirm(
                   group.length === 1
-                    ? "Allow this Calendar change once?"
-                    : `Allow these ${group.length} Calendar changes once?`,
+                    ? "Allow this Calendar request once?"
+                    : `Allow these ${group.length} Calendar requests once?`,
                   body,
                 );
               } finally {
@@ -183,7 +184,19 @@ export default function calendar(pi: ExtensionAPI, deps = { credentials, request
                 );
               }
               const { key, property, message } = approval;
-              if (!ctx.hasUI) issue = "This Calendar change needs the owner present.";
+              if (
+                (tool.name === "list_events" || tool.name === "get_event") &&
+                v.is(calendarArgs, args)
+              ) {
+                const config = await workspaceConfig(root).catch(() => undefined);
+                if (
+                  config?.personas?.[persona]?.calendar?.read_without_asking?.includes(
+                    args.calendarId ?? "primary",
+                  )
+                )
+                  return { [key]: { action: "accept", content: { [property]: "ALLOW_ONCE" } } };
+              }
+              if (!ctx.hasUI) issue = "This Calendar request needs the owner present.";
               else if (
                 message.length > maxDialogLength ||
                 !message.trim() ||
