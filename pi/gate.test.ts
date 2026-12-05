@@ -310,7 +310,7 @@ const user = (content: unknown) => ({
 test("tool routing, session context, browser snapshots and private audit", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "gate-"));
   t.after(() => rm(root, { recursive: true, force: true }));
-  const personaDir = join(root, "personas/life");
+  const personaDir = join(root, "personas/first");
   await mkdir(join(personaDir, "routines"), { recursive: true });
   const routine = join(personaDir, "routines/brief.md");
   const routineText = "---\nevery: 1h\n---\nRead the headlines." + "b".repeat(2100);
@@ -338,7 +338,7 @@ test("tool routing, session context, browser snapshots and private audit", async
         },
         exec: async () => ({
           code: 0,
-          stdout: JSON.stringify([{ persona: "life", status: "due", id: "routine:brief" }]),
+          stdout: JSON.stringify([{ persona: "first", status: "due", id: "routine:brief" }]),
         }),
         getAllTools: () => [
           { name: "search", description: "Search the web" },
@@ -487,13 +487,13 @@ test("tool routing, session context, browser snapshots and private audit", async
         },
         ctx,
       );
-    await opened("a", "agent-life");
-    await opened("b", "agent-life");
+    await opened("a", "agent-first");
+    await opened("b", "agent-first");
     await opened("theirs", "default");
     const viewer = [
       ["preview_snapshot", {}],
       ["preview_open", { tabId: "a", open: true }],
-      ["preview_open", { profileId: "agent-life" }],
+      ["preview_open", { profileId: "agent-first" }],
       ["preview_wait_for", { text: "ready" }],
       ["preview_resize", { mode: "fill" }],
       ["preview_set_appearance", { colorScheme: "dark" }],
@@ -506,13 +506,13 @@ test("tool routing, session context, browser snapshots and private audit", async
     assert.equal(cards.length, 0);
     for (const input of [
       {},
-      { profileId: "agent-work" },
+      { profileId: "agent-second" },
       { tabId: "theirs" },
       { tabId: "a", reuseExistingTab: false },
     ])
       await call("preview_open", input);
     assert.equal(cards.length, 4);
-    assert.match(cards[3], /own browser profile, agent-life/);
+    assert.match(cards[3], /own browser profile, agent-first/);
     await call("preview_snapshot", { tabId: "theirs" });
     assert.match(cards[4], /not opened with this assistant/);
     cards.length = 0;
@@ -544,7 +544,7 @@ test("tool routing, session context, browser snapshots and private audit", async
     await call("preview_navigate", { url });
     await call("preview_navigate", { target: { kind: "url", url } });
     await call("preview_navigate", { port: 8080 });
-    await call("preview_open", { url, profileId: "agent-life" });
+    await call("preview_open", { url, profileId: "agent-first" });
     await call("preview_dialog", { accept: false });
     assert.equal(descriptions.length, before + 9);
     assert.equal(cards.length, 0);
@@ -560,7 +560,7 @@ test("tool routing, session context, browser snapshots and private audit", async
     await dueTool!.execute("id", {}, undefined, undefined, ctx as unknown as ExtensionToolContext);
     await evaluate();
     const due = JSON.parse(descriptions.at(-1)!).due;
-    assert.match(due, /^life due routine:brief\nroutine:brief\nRead the headlines/);
+    assert.match(due, /^first due routine:brief\nroutine:brief\nRead the headlines/);
     assert.equal(due.length, 2000);
     await invoke("mcp__ext__item");
     assert.deepEqual(JSON.parse(descriptions.at(-1)!), {
