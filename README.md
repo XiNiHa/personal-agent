@@ -14,7 +14,7 @@ Each assistant is a directory in the workspace and a project in T3 Code. Its ses
 
 - Linux with systemd, and T3 Code with a Pi instance
 - Node 26 or later, and pnpm
-- git, bubblewrap, age, and `flock` from util-linux
+- git, bubblewrap, age 1.3 or later, and `flock` from util-linux
 
 ## Setup
 
