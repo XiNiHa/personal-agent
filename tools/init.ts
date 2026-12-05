@@ -158,6 +158,9 @@ async function main() {
   console.log(
     `Create a host project for ${root} and one for each persona directory:\n${[...personas].map((name) => join(root, "personas", name)).join("\n")}`,
   );
+  console.log(
+    `Notifications, the scheduler and the optional pieces are set up next: see Setup in ${join(root, "harness/README.md")}.`,
+  );
 }
 
 main().catch((error) => {
