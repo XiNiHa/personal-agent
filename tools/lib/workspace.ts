@@ -68,6 +68,13 @@ const AppEntry = v.pipe(
 );
 const PersonaConfig = v.nullable(
   v.looseObject({
+    project: v.optional(
+      v.pipe(
+        v.string(),
+        v.minLength(1),
+        v.check((id) => !/[^a-zA-Z0-9:_.-]/.test(id)),
+      ),
+    ),
     devices: v.optional(v.record(DeviceName, v.strictObject({ apps: v.array(AppEntry) }))),
     calendar: v.optional(v.object({ read_without_asking: v.optional(v.array(v.string())) })),
   }),
@@ -128,6 +135,13 @@ export const Config = v.pipe(
 type WorkspaceConfig = v.InferOutput<typeof Config>;
 export function calendarBackend(config: WorkspaceConfig) {
   return config.calendar?.backend ?? "mcp";
+}
+export function otherProjects(config: WorkspaceConfig, persona: string) {
+  const projects = new Map<string, string>();
+  for (const [name, entry] of Object.entries(config.personas ?? {}))
+    if (name !== persona && entry?.project && entry.project !== config.personas?.[persona]?.project)
+      projects.set(name, entry.project);
+  return projects;
 }
 export function personaDevices(config: WorkspaceConfig, persona: string) {
   return new Map(

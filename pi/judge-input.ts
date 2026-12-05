@@ -38,18 +38,40 @@ function userText(content: string | { type: string; text?: string }[]) {
         .join("");
 }
 
-export function wakeId(branch: Branch, priorLeaf?: string) {
+function startingMessage(branch: Branch, priorLeaf?: string) {
   const start = priorLeaf === undefined ? 0 : branch.findIndex((e) => e.id === priorLeaf) + 1;
   if (priorLeaf !== undefined && start === 0) return;
   const first = branch.slice(start).find((e) => e.type === "message" && e.message.role === "user");
-  if (
-    first?.type === "message" &&
-    first.message.role === "user" &&
-    /^\[T3 Code: scheduled task "[^\r\n]*" sent this prompt, not the user typing in this chat\.\](?:\r?\n|$)/.test(
-      userText(first.message.content),
-    )
-  )
-    return first.id;
+  if (first?.type === "message" && first.message.role === "user")
+    return { id: first.id, content: first.message.content };
+}
+
+const scheduledLine =
+  /^\[T3 Code: scheduled task "[^\r\n]*" sent this prompt, not the user typing in this chat\.\](?:\r?\n|$)/;
+const localSender =
+  /^\[T3 Code: (?:this message came through T3 Code's tools, not from the user typing in this chat\.|the agent in T3 thread "([^"\r\n]+)" sent this message, not the user\.)\]\n\n/;
+
+// Every line of the host's except the scheduler's marks a message that came through its tools.
+// Only the two lines a thread started on this machine gets can carry an assistant's request.
+export function hostMessage(branch: Branch, priorLeaf?: string) {
+  const first = startingMessage(branch, priorLeaf);
+  if (!first) return;
+  const text = userText(first.content);
+  if (!text.trimStart().startsWith("[T3 Code: ") || scheduledLine.test(text)) return;
+  const local = localSender.exec(text);
+  const textOnly =
+    typeof first.content === "string" || first.content.every((part) => part.type === "text");
+  return {
+    id: first.id,
+    sender: local?.[1] || undefined,
+    body: local && textOnly ? text.slice(local[0].length) : undefined,
+    opensThread: startingMessage(branch)?.id === first.id,
+  };
+}
+
+export function wakeId(branch: Branch, priorLeaf?: string) {
+  const first = startingMessage(branch, priorLeaf);
+  if (first && scheduledLine.test(userText(first.content))) return first.id;
 }
 
 export function transcript(branch: Branch): Entry[] {

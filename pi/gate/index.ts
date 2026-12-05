@@ -7,8 +7,8 @@ import { appendFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { basename, dirname, join } from "node:path";
 import { workspaceConfig, personaDevices } from "../../tools/lib/workspace.ts";
-import { concealed, decide, hostPrefix, hostTool } from "./allowlist.ts";
-import { browserSession, browserTool } from "../browser-gate.ts";
+import { concealed, decide, hostTool } from "./allowlist.ts";
+import { browserSession } from "../browser-gate.ts";
 import { capture } from "./capture.ts";
 import { claimant, record, type Call, type Claim } from "./decider.ts";
 import { families } from "./families.ts";
@@ -17,6 +17,7 @@ import { harnessVersion, versionCheck } from "./harness-version.ts";
 import { idlePolling } from "./idle-polling.ts";
 import { judgeSession, modelJudge, type Judge, type Rule } from "../judge.ts";
 import { PhoneError, phoneSession, registerPhone } from "../phone.ts";
+import { confirmRequest, requestDecider } from "../requests.ts";
 import { sandboxTools } from "../sandbox-tools.ts";
 import { SkillError, skillApprovals, writtenSkills } from "../skill-tools.ts";
 import { trustedTools } from "../trusted-tools.ts";
@@ -94,14 +95,12 @@ export default function gate(
   const cwd = process.cwd();
   const profile =
     root && dirname(cwd) === join(root, "personas") ? "agent-" + basename(cwd) : undefined;
+  const persona = profile ? basename(cwd) : undefined;
   const startSession = () => {
-    const approver = judgeSession(
-      judge ?? modelJudge(root),
-      root,
-      profile ? basename(cwd) : undefined,
-    );
+    const approver = judgeSession(judge ?? modelJudge(root), root, persona);
     return {
       approver,
+      requests: requestDecider(root, persona, approver.hostStarted),
       phone: undefined as ReturnType<typeof phoneSession> | undefined,
       browser: browserSession(approver, profile),
     };
@@ -112,6 +111,7 @@ export default function gate(
     pi,
     profile && root ? writtenSkills(root, basename(cwd)) : undefined,
   );
+  const deciders = (current: Session) => families(current, approvals, root, persona);
   let session = startSession();
   const retired = new Set<() => Promise<void>>();
   async function cleanupPhones(idle = false) {
@@ -133,21 +133,29 @@ export default function gate(
     await cleanupPhones();
   });
   let breaker = turnBreaker();
-  pi.on("agent_start", (_event, ctx) => {
+  // The host emits `agent_start` again when it continues a run by itself, with no new message.
+  pi.on("before_agent_start", (event, ctx) =>
+    session.approver.start(ctx, event.messageType === "custom"),
+  );
+  pi.on("agent_start", () => {
     approvals.clear();
     session.phone?.clear();
     breaker = turnBreaker();
-    session.approver.start(ctx);
   });
-  pi.on("tool_result", async (event) => {
-    const tool = browserTool(event.toolName);
-    if (tool) session.browser.observe(event, tool);
-    if (hostPrefix.test(event.toolName))
-      return session.phone?.observe(event, event.toolName.replace(hostPrefix, ""));
+  pi.on("tool_result", (event) => {
+    const tool = { name: event.toolName, hostTool: hostTool(event.toolName) };
+    return claimant(deciders(session), tool)?.observe?.(event, tool);
   });
   const dir = dirname(import.meta.dirname);
   sandboxTools(pi, dir);
-  trustedTools(pi, dir, root, undefined, (ctx) => session.approver.beginDue(ctx));
+  trustedTools(
+    pi,
+    dir,
+    root,
+    undefined,
+    (ctx) => session.approver.beginDue(ctx),
+    (ctx) => confirmRequest(root, persona, session.approver.hostMessage(ctx)),
+  );
   calendar(pi);
   pi.on("session_start", async (_event, ctx) => {
     polling.start(ctx, () => {
@@ -275,8 +283,7 @@ export default function gate(
   // A rule that was given stands even if the turn has stopped meanwhile. Only the judge is no
   // longer asked then.
   async function settle(call: Call, current: Session, turn: Turn): Promise<Settled> {
-    const deciders = families(current, approvals, root, profile ? basename(cwd) : undefined);
-    const claim = await claimant(deciders, call)?.decide(call);
+    const claim = await claimant(deciders(current), call)?.decide(call);
     if (claim?.rule) return { rule: claim.rule, audited: claim.audited, claim };
     if (turn.stopped) return { rule: ["block", stopped] };
     return { rule: await judged(call, current), audited: true, claim };

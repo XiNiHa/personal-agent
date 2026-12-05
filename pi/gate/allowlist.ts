@@ -1,8 +1,4 @@
-import { readFile } from "node:fs/promises";
-import { homedir } from "node:os";
-import { join } from "node:path";
 import * as v from "valibot";
-import { parse } from "../../tools/lib/parse.ts";
 import type { Rule } from "../judge.ts";
 import { skillTools } from "../skill-tools.ts";
 import { classifySql } from "../sql-rule.ts";
@@ -10,7 +6,18 @@ import { record, type Args, type Decider } from "./decider.ts";
 
 export const hostPrefix = /^mcp__t3[-_]code__/;
 export const concealed = ["grep", "find", "ls", "powershell"];
-const scoped = ["bash", "read", "edit", "write", "commit", "notify", "due", "done", "tool_search"];
+const scoped = [
+  "bash",
+  "read",
+  "edit",
+  "write",
+  "commit",
+  "notify",
+  "due",
+  "asked",
+  "done",
+  "tool_search",
+];
 const listed = [
   "send_to_user",
   "request_secret",
@@ -19,12 +26,11 @@ const listed = [
   "task_cancel",
   "t3_background_wait",
 ];
-const message = v.strictObject({
-  threadId: v.string(),
-  message: v.string(),
-  clientRequestId: v.optional(v.string()),
-  mode: v.optional(v.picklist(["auto", "queue", "steer"])),
-});
+const sqlArgs = v.strictObject({ statement: v.string() });
+// The host delivers a message that starts like a command or a skill mention without its sender
+// line, and the session that such a message opens would read it as the owner typing.
+export const attributed = v.pipe(v.string(), v.regex(/^[\p{L}\p{N}]/u));
+export const unattributed: Rule = ["block", "Start the text with a letter or a digit."];
 const inherited = v.strictObject({
   task: v.string(),
   title: v.optional(v.string()),
@@ -42,7 +48,7 @@ export function hostTool(name: string) {
 }
 
 // A rule, or how the arguments decide it. Without a rule the judge decides.
-type Entry = Rule | ((args: Args, peers: string[]) => Rule | undefined);
+type Entry = Rule | ((args: Args) => Rule | undefined);
 
 const allow = (reason: string): Rule => ["allow", reason];
 const owner: Rule = ["ask", "Owner approval required"];
@@ -71,8 +77,7 @@ const tools = new Map<string, Entry>([
   [
     "sql",
     (args) => {
-      if (!v.is(v.strictObject({ statement: v.string() }), args))
-        return ["block", "Invalid SQL arguments"];
+      if (!v.is(sqlArgs, args)) return ["block", "Invalid SQL arguments"];
       const kind = classifySql(args.statement);
       if (kind !== "change") return allow(`SQL ${kind}`);
     },
@@ -84,11 +89,12 @@ const hostTools = new Map<string, Entry>([
   ["html_preview", page],
   ["html_render", page],
   [
-    "t3_thread_send",
-    (args, peers) =>
-      v.is(message, args) && peers.includes(args.threadId) ? allow("Configured peer") : owner,
+    "delegate_task",
+    (args) => {
+      if (!v.is(inherited, args)) return owner;
+      return v.is(attributed, args.task) ? allow("Inherited delegation") : unattributed;
+    },
   ],
-  ["delegate_task", (args) => (v.is(inherited, args) ? allow("Inherited delegation") : owner)],
 ]);
 
 // The first prefix that matches counts.
@@ -99,33 +105,18 @@ const servers: [prefix: string, entry: Entry][] = [
 
 // A tool the gate knows nothing about may run code or call other tools, so it goes to the owner.
 // Only MCP tools, whose calls show what they do, are left for the judge.
-export function decide(name: string, args: Args, peers: string[] = []) {
+export function decide(name: string, args: Args) {
   const entry = hostPrefix.test(name)
     ? (hostTools.get(hostTool(name)) ?? owner)
     : (tools.get(name) ?? servers.find(([prefix]) => name.startsWith(prefix))?.[1] ?? owner);
-  return typeof entry === "function" ? entry(args, peers) : entry;
-}
-
-async function readPeers() {
-  const config = process.env.XDG_CONFIG_HOME || join(homedir(), ".config");
-  try {
-    return parse(
-      v.array(v.string()),
-      JSON.parse(await readFile(join(config, "personal-agent/peers.json"), "utf8")),
-      "peer list",
-    );
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === "ENOENT") return [];
-    throw e;
-  }
+  return typeof entry === "function" ? entry(args) : entry;
 }
 
 export const staticTable: Decider = {
   family: "table",
   claims: () => true,
-  async decide(call) {
+  decide(call) {
     const args = record(call.input);
-    const peers = call.hostTool === "t3_thread_send" ? await readPeers() : [];
-    return { rule: decide(call.name, args, peers) };
+    return { rule: decide(call.name, args) };
   },
 };

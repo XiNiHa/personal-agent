@@ -1,4 +1,8 @@
-import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type {
+  ExtensionContext,
+  ToolResultEvent,
+  ToolResultEventResult,
+} from "@earendil-works/pi-coding-agent";
 import * as v from "valibot";
 import { parse } from "../../tools/lib/parse.ts";
 import type { Rule } from "../judge.ts";
@@ -35,13 +39,20 @@ export type Claim = {
 
 // The first decider to claim a call settles it and no other runs, so what a decider throws
 // blocks only a call of its own family.
+export type Tool = Pick<Call, "name" | "hostTool">;
+
 export type Decider = {
   family: string;
-  claims(call: Call): boolean;
+  claims(tool: Tool): boolean;
   // Called before the gate first yields, so the decision is made on the state the call arrived in.
   decide(call: Call): Claim | Promise<Claim>;
+  // What it returns replaces the result the model sees.
+  observe?(
+    result: ToolResultEvent,
+    tool: Tool,
+  ): ToolResultEventResult | void | Promise<ToolResultEventResult | void>;
 };
 
-export function claimant(deciders: Decider[], call: Call) {
-  return deciders.find((decider) => decider.claims(call));
+export function claimant(deciders: Decider[], tool: Tool) {
+  return deciders.find((decider) => decider.claims(tool));
 }

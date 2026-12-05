@@ -16,7 +16,7 @@ import { PhoneError, phoneSession } from "./phone.ts";
 import gate, { calendarDecision, decide } from "./gate/index.ts";
 import { cliArgs } from "./trusted-tools.ts";
 
-const action = (name: string, args = {}) => decide(name, args, ["peer"])?.[0] ?? "judge";
+const action = (name: string, args = {}) => decide(name, args)?.[0] ?? "judge";
 
 test("gate allowlist and defaults", () => {
   for (const name of [
@@ -50,7 +50,7 @@ test("gate allowlist and defaults", () => {
     }
     const send = (extra: object) =>
       action(prefix + "t3_thread_send", { threadId: "peer", message: "hello", ...extra });
-    assert.equal(send({ mode: "queue" }), "allow");
+    assert.equal(send({ mode: "queue" }), "ask");
     for (const extra of [
       { threadId: "other" },
       { environmentId: "x" },
@@ -59,6 +59,8 @@ test("gate allowlist and defaults", () => {
     ])
       assert.equal(send(extra), "ask");
     assert.equal(action(prefix + "delegate_task", { task: "work", isolation: "shared" }), "allow");
+    for (const task of ["/work", " work", "$skill work", ""])
+      assert.equal(action(prefix + "delegate_task", { task }), "block");
     for (const extra of [
       { target: { model: "x" } },
       { target: { environmentId: "x" } },
@@ -168,6 +170,22 @@ test("headless calls, declined cards, UI errors and audit failures block executi
   assert.ok(!log.includes("sample-private"));
   assert.equal(log.trim().split("\n").length, 5);
   assert.match(log, /"argsHash":"[a-f0-9]{64}"/);
+  await writeFile(
+    join(root, "agent.yaml"),
+    "timezone: UTC\npersonas: {worker: {project: example}}",
+  );
+  assert.equal(
+    (
+      await call(
+        {
+          toolName: "mcp__t3-code__t3_thread_launch",
+          input: { projectId: "example", message: "Question?" },
+        },
+        { hasUI: false },
+      )
+    )?.block,
+    true,
+  );
 });
 
 test("a changed or unreadable harness blocks every tool through the settlement grace period", async (t) => {

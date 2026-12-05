@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import * as v from "valibot";
 import { parse } from "../tools/lib/parse.ts";
 import { workspaceConfig } from "../tools/lib/workspace.ts";
-import { judgeInput, wakeId, type JudgeImage } from "./judge-input.ts";
+import { hostMessage, judgeInput, wakeId, type JudgeImage } from "./judge-input.ts";
 
 // See NOTICE for the policy's attribution.
 const policy = parse(
@@ -118,16 +118,37 @@ async function review(
 export function judgeSession(judge: Judge, root?: string, persona?: string) {
   let due: { wake: string; text: string | null } | undefined;
   let priorLeaf: string | undefined;
+  // True for a run with no message to tell who started it: one an extension started, or one
+  // whose boundary could not be taken. It counts as started through the host's tools, and a
+  // message queued into it later does not change that.
+  let anonymous = false;
+  const wakeOf = (ctx: ExtensionContext) =>
+    anonymous ? undefined : wakeId(ctx.sessionManager.getBranch(), priorLeaf);
+  const hostMessageOf = (ctx: ExtensionContext) =>
+    anonymous ? undefined : hostMessage(ctx.sessionManager.getBranch(), priorLeaf);
+  const hostStarted = (ctx: ExtensionContext) => anonymous || hostMessageOf(ctx) !== undefined;
   return {
-    start(ctx: ExtensionContext) {
-      priorLeaf = ctx.sessionManager.getBranch().at(-1)?.id;
+    start(ctx: ExtensionContext, byExtension = false) {
+      anonymous = true;
       due = undefined;
+      priorLeaf = ctx.sessionManager.getBranch().at(-1)?.id;
+      anonymous = byExtension;
     },
-    scheduled(ctx: ExtensionContext) {
-      return wakeId(ctx.sessionManager.getBranch(), priorLeaf) !== undefined;
+    scheduled: (ctx: ExtensionContext) => wakeOf(ctx) !== undefined,
+    hostStarted,
+    hostMessage(ctx: ExtensionContext) {
+      const message = hostMessageOf(ctx);
+      return message && { ...message, entry: ctx.sessionManager.getSessionId() + ":" + message.id };
+    },
+    skillsRestricted(ctx: ExtensionContext) {
+      if (anonymous) return true;
+      const branch = ctx.sessionManager.getBranch();
+      return (
+        wakeId(branch, priorLeaf) !== undefined || hostMessage(branch, priorLeaf) !== undefined
+      );
     },
     beginDue(ctx: ExtensionContext) {
-      const wake = wakeId(ctx.sessionManager.getBranch(), priorLeaf);
+      const wake = wakeOf(ctx);
       if (!wake || (due?.wake === wake && due.text !== null)) return;
       if (due?.wake !== wake) due = { wake, text: null };
       const current = due;

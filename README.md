@@ -55,6 +55,7 @@ Everything else is off until you set it up:
 - **Vault**, for secrets that need your authenticator code each time they are used: `harness/install/vault.sh`.
 - **Google Calendar.** Store an OAuth client as the persona's `google-oauth-client-id` and `google-oauth-client-secret` secrets, then run `node harness/tools/calendar-login.ts <persona>`. `calendar.backend` chooses between Google's Calendar MCP server (`mcp`, the default) and the Calendar API (`api`, read-only).
 - **Phones.** Declare a device under `devices`, and list the apps a persona may use on it. Your rules for an app go in `apps/<package>.md`.
+- **Asking each other.** Put each persona's T3 Code project id under its name as `project`. An assistant can then ask another one and read its answer.
 - **Skills.** What you install under `.agents/skills` at the workspace root is available to every assistant and read-only to all of them.
 
 An `agent.yaml` with these pieces looks like this:
@@ -69,6 +70,7 @@ devices:
   spare-phone:
 personas:
   life:
+    project: example-life
     devices:
       spare-phone:
         apps:

@@ -4,7 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { $ } from "zx";
-import { load, personaDevices, workspaceConfig } from "./lib/workspace.ts";
+import { parse } from "./lib/parse.ts";
+import { Config, otherProjects, load, personaDevices, workspaceConfig } from "./lib/workspace.ts";
 
 async function fixture(t: TestContext) {
   const temp = await mkdtemp(join(tmpdir(), "workspace-init-"));
@@ -165,4 +166,22 @@ test("device grants validate identifiers, resolve defaults and require a defined
     ["handset", pkg, "--help"],
   ])
     await assert.rejects(config(name, app, id));
+});
+
+test("persona projects accept host ids and exclude the session's own project", async () => {
+  const config = {
+    timezone: "UTC",
+    personas: {
+      first: { project: "own" },
+      same: { project: "own" },
+      second: { project: "host:Second_1.2-3" },
+      empty: null,
+    },
+  };
+  assert.deepEqual(
+    [...otherProjects(parse(Config, config, "fixture"), "first")],
+    [["second", "host:Second_1.2-3"]],
+  );
+  for (const project of ["", "a/b", "a\n", "with space", 7])
+    assert.throws(() => parse(Config, { ...config, personas: { first: { project } } }, "fixture"));
 });

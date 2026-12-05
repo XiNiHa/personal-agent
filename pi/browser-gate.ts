@@ -225,5 +225,6 @@ export function browserDecider(browser: ReturnType<typeof browserSession>): Deci
       const args = record(input);
       return { rule: await browser.decide(browserTool(name)!, args, ctx), audited: true };
     },
+    observe: (result, { name }) => browser.observe(result, browserTool(name)!),
   };
 }

@@ -885,5 +885,6 @@ export function deviceDecider(session: Holder): Decider {
         allowed: hostTool === "device_open" ? (id) => session.phone?.opened(id, args) : undefined,
       };
     },
+    observe: (result, { hostTool }) => session.phone?.observe(result, hostTool),
   };
 }

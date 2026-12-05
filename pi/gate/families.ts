@@ -8,6 +8,7 @@ import type { skillApprovals } from "../skill-tools.ts";
 
 type Session = {
   approver: ReturnType<typeof judgeSession>;
+  requests: Decider;
   browser: ReturnType<typeof browserSession>;
   phone?: ReturnType<typeof phoneSession>;
 };
@@ -25,6 +26,7 @@ export function families(
     calendarDecider(root, persona),
     phoneDecider(session),
     deviceDecider(session),
+    session.requests,
     staticTable,
   ];
 }

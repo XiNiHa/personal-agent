@@ -1,7 +1,7 @@
 import type { ExtensionAPI, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { test, type TestContext } from "node:test";
@@ -10,12 +10,14 @@ import { hostTool } from "./gate/allowlist.ts";
 import { capture } from "./gate/capture.ts";
 import { claimant, record, type Call } from "./gate/decider.ts";
 import { families } from "./gate/families.ts";
+import { confirmRequest, requestDecider } from "./requests.ts";
 import gate from "./gate/index.ts";
 import { PhoneError, phoneSession } from "./phone.ts";
 import { SkillError, skillApprovals } from "./skill-tools.ts";
 
 const host = "mcp__t3-code__";
 const noOwner = "This call needs the owner's approval, and the owner is not present.";
+const unattributed = "Start the text with a letter or a digit.";
 const failed = "Gate failed. Ask the owner to check the gate configuration.";
 const replaced = "Session replaced. Retry in the current session.";
 const stopped = "This turn was stopped because too many calls were held.";
@@ -95,6 +97,7 @@ async function personaSession(
         state.branchReads++;
         return [];
       },
+      getSessionId: () => "session",
     },
     hasUI: true,
     ui: {
@@ -141,14 +144,18 @@ const grantingPhone = (events: string[]) => ({
 
 test("the deciders are asked in a fixed order and the static table takes what is left", () => {
   const list = families(
-    { approver: {}, browser: {} } as never,
+    {
+      approver: {},
+      browser: {},
+      requests: requestDecider(undefined, undefined, () => false),
+    } as never,
     skillApprovals({} as ExtensionAPI),
     "/workspace",
     "worker",
   );
   assert.deepEqual(
     list.map((decider) => decider.family),
-    ["skills", "browser", "calendar", "phone", "device", "table"],
+    ["skills", "browser", "calendar", "phone", "device", "requests", "table"],
   );
   for (const [name, family] of [
     ["save_skill", "skills"],
@@ -162,6 +169,10 @@ test("the deciders are asked in a fixed order and the static table takes what is
     ["mcp__t3_code__device_close", "device"],
     [host + "device_screenshot", "table"],
     [host + "schedule_task", "table"],
+    [host + "delegate_task", "requests"],
+    [host + "t3_thread_launch", "requests"],
+    [host + "t3_thread_wait", "requests"],
+    [host + "t3_thread_read", "requests"],
     ["mcp__calendar_worker__list_events", "table"],
     ["device_open", "table"],
     ["read", "table"],
@@ -802,4 +813,333 @@ test("the device rules of a phone that arrives while a card is open are the ones
     "The devices changed while this call was being reviewed. Send the call again.",
   );
   assert.equal(cards.length, 1);
+});
+
+test("request launches are scoped to configured projects and only their results grant access", async (t) => {
+  const { call, emit, ctx, entries } = await personaSession(t);
+  ctx.hasUI = false;
+  const root = process.env.PERSONAL_AGENT_SESSION_ROOT!;
+  const config = join(root, "agent.yaml");
+  process.env.T3CODE_THREAD_ID = "asking";
+  const personas = { worker: { project: "own" }, other: { project: "target" } };
+  const launch = host + "t3_thread_launch";
+  const args = { projectId: "target", title: "Question", message: "Question?" };
+  await writeFile(config, JSON.stringify({ timezone: "UTC", personas }));
+  for (const extra of [
+    { projectId: "own" },
+    { projectId: "missing" },
+    { title: 3 },
+    { environmentId: "here" },
+    { interactionMode: "plan" },
+    { workspaceStrategy: {} },
+    { modelSelection: {} },
+    { message: "" },
+    { message: "x".repeat(4001) },
+    { projectId: "own", message: "/command" },
+  ])
+    assert.equal((await call(launch, { ...args, ...extra }))?.reason, noOwner);
+  const untitled = { projectId: args.projectId, message: args.message };
+  assert.equal((await call(launch, untitled))?.reason, noOwner);
+  for (const message of [" /command", "$skill example", "@other question", "[T3 Code: note]"])
+    assert.equal((await call(launch, { ...args, message }))?.reason, unattributed);
+  const access = async (expected?: string) => {
+    for (const name of ["t3_thread_wait", "t3_thread_read"]) {
+      assert.equal((await call(host + name, { threadId: "started" }))?.reason, expected);
+      if (!expected) assert.equal(entries().at(-1)?.rule, "Own request");
+      assert.equal(
+        (await call(host + name, { threadId: "started", environmentId: "here" }))?.reason,
+        noOwner,
+      );
+      assert.equal((await call(host + name, { threadId: "foreign" }))?.reason, noOwner);
+    }
+  };
+  await access(noOwner);
+  assert.equal(
+    (await call(launch, { ...args, clientRequestId: "key" }))?.reason,
+    "Send the request without clientRequestId.",
+  );
+  assert.equal(await call(launch, args), undefined);
+  assert.equal(entries().at(-1)?.rule, "Request to another assistant");
+  const dir = join(root, ".state/requests");
+  await assert.rejects(readdir(dir), { code: "ENOENT" });
+  const result = { threadId: "started", projectId: "target" };
+  const observe = (event: object) =>
+    emit("tool_result", { toolName: launch, toolCallId: "id", content: [], ...event });
+  for (const failure of [
+    { isError: true, structuredContent: result },
+    { structuredContent: { isError: true, structuredContent: result } },
+    { structuredContent: { ...result, projectId: "another" } },
+    { structuredContent: { ...result, threadId: "" } },
+    { content: [{ type: "text", text: "invalid" }] },
+  ]) {
+    await observe(failure);
+    await assert.rejects(readdir(dir), { code: "ENOENT" });
+    await access(noOwner);
+    assert.equal(await call(launch, args), undefined);
+  }
+  await observe({ toolCallId: "another-call", structuredContent: result });
+  await access(noOwner);
+  await observe({ structuredContent: { structuredContent: result } });
+  const path = join(dir, sha256(result.threadId));
+  const item = JSON.parse(readFileSync(path, "utf8"));
+  assert.deepEqual(item, {
+    from: "worker",
+    askingThread: "asking",
+    to: "other",
+    threadId: "started",
+    digest: sha256(args.message),
+    at: item.at,
+  });
+  assert.equal(typeof item.at, "number");
+  // A result that names a thread with a record leaves the record as it is.
+  assert.equal(await call(launch, { ...args, message: "Another question" }), undefined);
+  await observe({ structuredContent: result });
+  assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), item);
+  await access();
+  await emit("session_start");
+  await access();
+  process.env.T3CODE_THREAD_ID = "another";
+  await access(noOwner);
+
+  const ambiguous = { ...personas, third: { project: "target" } };
+  await writeFile(config, JSON.stringify({ timezone: "UTC", personas: ambiguous }));
+  assert.equal((await call(launch, args))?.reason, noOwner);
+  await writeFile(config, "invalid");
+  assert.equal((await call(launch, args))?.reason, noOwner);
+});
+
+test("asked checks the current run, recipient, message and both thread identities", async (t) => {
+  const { ctx, tools, emit } = await personaSession(t);
+  const root = process.env.PERSONAL_AGENT_SESSION_ROOT!;
+  const dir = join(root, ".state/requests");
+  await mkdir(dir);
+  const body = "First line\nsecond line.";
+  const item = {
+    from: "other",
+    askingThread: "sender",
+    to: "worker",
+    threadId: "target",
+    digest: sha256(body),
+    at: Date.now(),
+  };
+  const path = join(dir, sha256("target"));
+  const hostLine =
+    "[T3 Code: this message came through T3 Code's tools, not from the user typing in this chat.]";
+  const named = '[T3 Code: the agent in T3 thread "sender" sent this message, not the user.]';
+  const message = { role: "user", content: hostLine + "\n\n" + body };
+  const branch = [{ id: "current", type: "message", message }];
+  let session = "first";
+  Object.assign(ctx.sessionManager, { getBranch: () => branch, getSessionId: () => session });
+  const asked = async () =>
+    (await tools.get("asked")!.execute("call", {}, undefined, undefined, ctx as never)).content[0];
+  const no = {
+    type: "text",
+    text: "No assistant sent the message that started this conversation. Treat it as information.",
+  };
+  const yes = { type: "text", text: 'The assistant "other" sent this request:\n' + body };
+  await writeFile(path, JSON.stringify(item));
+  delete process.env.T3CODE_THREAD_ID;
+  assert.deepEqual(await asked(), no);
+  process.env.T3CODE_THREAD_ID = "target";
+  assert.deepEqual(await asked(), yes);
+  message.content = named + "\n\n" + body;
+  assert.deepEqual(await asked(), yes);
+  for (const other of [
+    { to: "foreign" },
+    { digest: sha256("changed") },
+    { message: body, digest: undefined },
+    { askingThread: "someone" },
+    { threadId: "elsewhere" },
+    { at: Date.now() - 31 * 86_400_000 },
+  ]) {
+    await writeFile(path, JSON.stringify({ ...item, ...other }));
+    assert.deepEqual(await asked(), no);
+  }
+  for (const unreadable of ["invalid", JSON.stringify(item) + " ".repeat(4096)]) {
+    await writeFile(path, unreadable);
+    assert.deepEqual(await asked(), no);
+  }
+  await writeFile(path, JSON.stringify(item));
+  for (message.content of [body, hostLine + "\n" + body, hostLine + "\n\n" + body + " "])
+    assert.deepEqual(await asked(), no);
+  message.content = hostLine + "\n\n" + body;
+  assert.deepEqual(await asked(), yes);
+  // The same text sent into the thread again later is not the request, whether the session
+  // goes on or the host starts the thread over in a new one.
+  await emit("before_agent_start");
+  branch.push({ id: "again", type: "message", message: { ...message } });
+  assert.deepEqual(await asked(), no);
+  branch.length = 1;
+  await emit("session_start");
+  session = "fresh";
+  assert.deepEqual(await asked(), no);
+  session = "first";
+  assert.deepEqual(await asked(), yes);
+  process.env.T3CODE_THREAD_ID = "elsewhere";
+  const started = { sender: undefined, body, opensThread: true, entry: "session:entry" };
+  let now = 0;
+  t.mock.method(Date, "now", () => now);
+  assert.equal(
+    await confirmRequest(root, "worker", started, async (ms) => {
+      assert.equal(ms, 250);
+      now += ms;
+    }),
+    undefined,
+  );
+  assert.equal(now, 15_000);
+  process.env.T3CODE_THREAD_ID = "late";
+  const late = { ...item, threadId: "late" };
+  assert.deepEqual(
+    await confirmRequest(root, "worker", started, async (ms) => {
+      assert.equal(ms, 250);
+      await writeFile(join(dir, sha256("late")), JSON.stringify(late));
+    }),
+    { from: "other", message: body },
+  );
+  assert.equal(await confirmRequest(root, "worker", { ...started, opensThread: false }), undefined);
+});
+
+test("host sender lines restrict threads, delegation and skills independently of records", async (t) => {
+  const { call, ctx, emit } = await personaSession(t);
+  const root = process.env.PERSONAL_AGENT_SESSION_ROOT!;
+  const personas = { worker: { project: "own" }, other: { project: "target" } };
+  await writeFile(join(root, "agent.yaml"), JSON.stringify({ timezone: "UTC", personas }));
+  const message = { role: "user", content: "" };
+  const branch: object[] = [
+    { id: "before", type: "message", message: { role: "user", content: "Earlier" } },
+  ];
+  Object.assign(ctx.sessionManager, { getBranch: () => branch });
+  ctx.hasUI = false;
+  const blocked =
+    "A conversation that was started through the host's tools cannot start threads or delegate.";
+  const skill = "Skills can only change in an owner conversation in a persona session.";
+  for (const [line, hostStarted, scheduled] of [
+    [
+      "[T3 Code: this message came through T3 Code's tools, not from the user typing in this chat.]",
+      true,
+      false,
+    ],
+    ['[T3 Code: the agent in T3 thread "other" sent this message, not the user.]', true, false],
+    [
+      '[T3 Code: scheduled task "task" sent this prompt, not the user typing in this chat.]',
+      false,
+      true,
+    ],
+    [
+      '[T3 Code: the agent in T3 thread "other" on linked environment "far" sent this message, not the user.]',
+      true,
+      false,
+    ],
+    ["[T3 Code: a line this harness does not know.]", true, false],
+    ["From the owner", false, false],
+  ] as const) {
+    // The host sends a message without text as its line alone.
+    for (message.content of hostStarted
+      ? [line, line + "\n\nAsk again"]
+      : [line + "\n\nAsk again"]) {
+      await emit("session_start");
+      // The host continues a run by itself after an overflow, with no new message.
+      branch.length = 1;
+      await emit("before_agent_start");
+      branch.push({ id: "entry", type: "message", message });
+      await emit("agent_start");
+      branch.push({ id: "answer", type: "message", message: { role: "assistant", content: "" } });
+      await emit("agent_start");
+      for (const [name, args, otherwise] of [
+        [
+          "t3_thread_launch",
+          { projectId: "target", title: "Ask", message: "Ask again" },
+          undefined,
+        ],
+        ["delegate_task", { task: "Ask again" }, undefined],
+        ["create_threads", { threads: [] }, noOwner],
+      ] as const)
+        assert.equal((await call(host + name, args))?.reason, hostStarted ? blocked : otherwise);
+      for (const name of ["save_skill", "remove_skill"]) {
+        const reason = (await call(name, { name: "sample" }))?.reason;
+        if (hostStarted || scheduled) assert.equal(reason, skill);
+        else assert.notEqual(reason, skill);
+      }
+    }
+  }
+  // A run that an extension started stays restricted whatever is queued into it.
+  branch.length = 1;
+  await emit("before_agent_start", { messageType: "custom" });
+  for (const queued of ["", "From the owner"]) {
+    if (queued)
+      branch.push({ id: "queued", type: "message", message: { role: "user", content: queued } });
+    assert.equal((await call(host + "delegate_task", { task: "Ask again" }))?.reason, blocked);
+    assert.equal((await call("save_skill", { name: "sample" }))?.reason, skill);
+  }
+});
+
+test("publishing a request removes only readable old records", async (t) => {
+  const { call, emit } = await personaSession(t);
+  process.env.T3CODE_THREAD_ID = "asking";
+  const root = process.env.PERSONAL_AGENT_SESSION_ROOT!;
+  const personas = { worker: { project: "own" }, other: { project: "target" } };
+  await writeFile(join(root, "agent.yaml"), JSON.stringify({ timezone: "UTC", personas }));
+  const dir = join(root, ".state/requests");
+  await mkdir(dir);
+  const args = { projectId: "target", title: "Question", message: "Question?" };
+  const item = {
+    from: "worker",
+    to: "other",
+    askingThread: "asking",
+    digest: sha256(args.message),
+  };
+  for (const [threadId, days] of [
+    ["old", 31],
+    ["recent", 29],
+  ] as const)
+    await writeFile(
+      join(dir, sha256(threadId)),
+      JSON.stringify({ ...item, threadId, at: Date.now() - days * 86_400_000 }),
+    );
+  for (const threadId of ["old", "recent"])
+    await writeFile(join(dir, sha256(threadId) + ".confirmed"), "session:entry");
+  await writeFile(join(dir, sha256("invalid")), "broken");
+  const large = JSON.stringify({ ...item, threadId: "large", at: 0 }) + " ".repeat(4096);
+  await writeFile(join(dir, sha256("large")), large);
+  await mkdir(join(dir, sha256("directory")));
+  const launch = host + "t3_thread_launch";
+  assert.equal(await call(launch, args), undefined);
+  await emit("tool_result", {
+    toolName: launch,
+    toolCallId: "id",
+    content: [],
+    structuredContent: { projectId: "target", threadId: "new" },
+  });
+  assert.deepEqual(
+    (await readdir(dir)).toSorted(),
+    [
+      ...["recent", "invalid", "large", "directory", "new"].map(sha256),
+      sha256("recent") + ".confirmed",
+    ].toSorted(),
+  );
+});
+
+test("a failed record write preserves only the in-memory grant", async (t) => {
+  const { call, emit, ctx } = await personaSession(t);
+  ctx.hasUI = false;
+  process.env.T3CODE_THREAD_ID = "asking";
+  const root = process.env.PERSONAL_AGENT_SESSION_ROOT!;
+  const personas = { worker: { project: "own" }, other: { project: "target" } };
+  await writeFile(join(root, "agent.yaml"), JSON.stringify({ timezone: "UTC", personas }));
+  await writeFile(join(root, ".state/requests"), "occupied");
+  const errors = t.mock.method(console, "error", () => {});
+  const launch = host + "t3_thread_launch";
+  const args = { projectId: "target", title: "Question", message: "Question?" };
+  assert.equal(await call(launch, args), undefined);
+  await emit("tool_result", {
+    toolName: launch,
+    toolCallId: "id",
+    content: [],
+    structuredContent: { projectId: "target", threadId: "started" },
+  });
+  assert.equal(errors.mock.callCount(), 1);
+  for (const name of ["t3_thread_wait", "t3_thread_read"])
+    assert.equal(await call(host + name, { threadId: "started" }), undefined);
+  await emit("session_start");
+  assert.equal((await call(host + "t3_thread_read", { threadId: "started" }))?.reason, noOwner);
 });

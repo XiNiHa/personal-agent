@@ -239,13 +239,13 @@ export function skillApprovals(pi: ExtensionAPI, skills?: ReturnType<typeof writ
     clear() {
       approvals.clear();
     },
-    decider(judge: { scheduled(ctx: ExtensionContext): boolean }): Decider {
+    decider(judge: { skillsRestricted(ctx: ExtensionContext): boolean }): Decider {
       return {
         family: "skills",
         claims: ({ name }) => isSkillTool(name),
         decide({ name, input, ctx }) {
           const args = record(input);
-          if (!skills || judge.scheduled(ctx))
+          if (!skills || judge.skillsRestricted(ctx))
             return {
               rule: [
                 "block",

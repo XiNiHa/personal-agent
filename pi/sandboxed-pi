@@ -130,7 +130,6 @@ fi
 args+=(
   --bind "$agent_dir" "$agent_dir"
   --ro-bind-try "$config/agent.key" "$config/agent.key"
-  --ro-bind-try "$config/peers.json" "$config/peers.json"
   # How the host application hands the agent files and typed secrets.
   --ro-bind-try "$home/.t3/userdata/attachments" "$home/.t3/userdata/attachments"
   --ro-bind-try "$home/.t3/userdata/secrets/files" "$home/.t3/userdata/secrets/files"
