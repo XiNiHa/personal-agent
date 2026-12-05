@@ -11,7 +11,8 @@ import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import * as v from "valibot";
 import { parse } from "../tools/lib/parse.ts";
-import { workspaceConfig, personaDevices } from "../tools/lib/workspace.ts";
+import { calendarCall } from "../tools/lib/calendar-api.ts";
+import { workspaceConfig, personaDevices, PersonaName } from "../tools/lib/workspace.ts";
 import { PhoneError, phoneSession, registerPhone } from "./phone.ts";
 import { browserSession, browserTool } from "./browser-gate.ts";
 import { judgeSession, modelJudge, type Judge, type Rule } from "./judge.ts";
@@ -55,6 +56,31 @@ const inherited = v.strictObject({
   isolation: v.optional(v.literal("shared")),
   target: v.optional(v.strictObject({})),
 });
+export async function calendarDecision(
+  name: string,
+  args: unknown,
+  root?: string,
+  persona?: string,
+): Promise<Rule> {
+  if (!root || !v.is(PersonaName, persona)) return ["block", "Calendar requires a persona session"];
+  if (!v.is(calendarCall, { name, args })) return ["block", "Invalid calendar arguments"];
+  const call = parse(calendarCall, { name, args }, "calendar arguments");
+  if (call.name === "calendar_list_calendars")
+    return [
+      "ask",
+      "Calendar list",
+      "List the calendars in the owner's Google Calendar, including ones other people share with the owner.",
+    ];
+  const id = call.args.calendarId ?? "primary";
+  const config = await workspaceConfig(root).catch(() => undefined);
+  if (config?.personas?.[persona]?.calendar?.read_without_asking?.includes(id))
+    return ["allow", "Listed calendar"];
+  return [
+    "ask",
+    "Calendar not listed",
+    `Read events from the calendar ${JSON.stringify(id)}, which is not on this assistant's list of calendars it reads without asking.`,
+  ];
+}
 export function decide(name: string, args: Record<string, unknown>, peers: string[] = []) {
   if (name === "sql") {
     if (!v.is(v.strictObject({ statement: v.string() }), args))
@@ -319,8 +345,15 @@ export default function gate(
       const stale = checkVersion();
       const json = JSON.stringify(event.input);
       argsHash = createHash("sha256").update(json).digest("hex");
-      const args = parse(v.record(v.string(), v.unknown()), event.input, "arguments");
       const name = event.toolName;
+      const calendarRule =
+        !turn.stopped && !stale && name.startsWith("calendar_")
+          ? await calendarDecision(name, event.input, root, profile ? basename(cwd) : undefined)
+          : undefined;
+      const args =
+        calendarRule?.[0] === "block"
+          ? {}
+          : parse(v.record(v.string(), v.unknown()), event.input, "arguments");
       const tool = browserTool(name);
       const hostTool = hostPrefix.test(name) ? name.replace(hostPrefix, "") : "";
       let phoneRule: Rule | undefined;
@@ -337,7 +370,8 @@ export default function gate(
             ? ["block", "Skills can only change in an owner conversation in a persona session."]
             : tool
               ? await current.browser.decide(tool, args, ctx)
-              : (phoneRule ??
+              : (calendarRule ??
+                phoneRule ??
                 current.phone?.hostDecision(hostTool, args, current.approver.scheduled(ctx)) ??
                 decide(
                   name,
@@ -367,7 +401,7 @@ export default function gate(
         review === "deny" && action === "block"
           ? "This call was rejected as too dangerous to offer for approval."
           : reason;
-      if (tool || phoneRule || !table) auditRule = reason;
+      if (tool || phoneRule || calendarRule || !table) auditRule = reason;
       if (action === "allow") decision = "allowed";
       if (action === "ask" && !ctx.hasUI)
         rule = "This call needs the owner's approval, and the owner is not present.";

@@ -13,7 +13,7 @@ import { YAML } from "zx";
 import { skillChange, writtenSkills } from "./skill-tools.ts";
 import { modelJudge } from "./judge.ts";
 import { PhoneError, phoneSession } from "./phone.ts";
-import gate, { decide } from "./gate.ts";
+import gate, { calendarDecision, decide } from "./gate.ts";
 import { cliArgs } from "./trusted-tools.ts";
 
 const action = (name: string, args = {}) => decide(name, args, ["peer"])?.[0] ?? "judge";
@@ -1098,4 +1098,42 @@ test("only a persona with a device grant activates phone and auto-allows its hos
     assert.equal(closeAttempts, persona === "worker" ? 3 : 0);
     errors.mock.restore();
   }
+});
+
+test("calendar reads use the persona's current grants and calendar discovery asks", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "calendar-gate-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const config = join(root, "agent.yaml");
+  await writeFile(
+    config,
+    "timezone: UTC\npersonas: {worker: {calendar: {read_without_asking: [primary, listed]}}}",
+  );
+  const rule = (name: string, args: unknown) => calendarDecision(name, args, root, "worker");
+  for (const args of [{}, { calendarId: null }, { calendarId: "listed" }])
+    assert.deepEqual(await rule("calendar_list_events", args), ["allow", "Listed calendar"]);
+  assert.deepEqual(await rule("calendar_get_event", { calendarId: "listed", eventId: "event" }), [
+    "allow",
+    "Listed calendar",
+  ]);
+  for (const [name, args] of [
+    ["calendar_other", {}],
+    ["calendar_list_events", { extra: true }],
+    ["calendar_get_event", {}],
+    ["calendar_list_calendars", []],
+    ["calendar_list_calendars", null],
+    ["calendar_list_events", { pageSize: 251 }],
+  ] as const)
+    assert.deepEqual(await rule(name, args), ["block", "Invalid calendar arguments"]);
+  assert.equal((await calendarDecision("calendar_list_events", {}, root))[0], "block");
+  assert.deepEqual(await rule("calendar_list_calendars", {}), [
+    "ask",
+    "Calendar list",
+    "List the calendars in the owner's Google Calendar, including ones other people share with the owner.",
+  ]);
+  await writeFile(config, "[");
+  assert.deepEqual(await rule("calendar_list_events", { calendarId: "listed" }), [
+    "ask",
+    "Calendar not listed",
+    'Read events from the calendar "listed", which is not on this assistant\'s list of calendars it reads without asking.',
+  ]);
 });

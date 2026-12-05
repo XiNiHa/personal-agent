@@ -80,6 +80,13 @@ export const Config = v.pipe(
         v.nullable(v.strictObject({ id: v.optional(DeviceName), ask: v.optional(v.boolean()) })),
       ),
     ),
+    calendar: v.optional(
+      v.pipe(
+        v.unknown(),
+        v.check((value) => !Array.isArray(value)),
+        v.strictObject({ backend: v.optional(v.picklist(["mcp", "api"])) }),
+      ),
+    ),
     timezone: v.string(),
     personas: v.optional(
       v.nullable(
@@ -119,6 +126,9 @@ export const Config = v.pipe(
   ),
 );
 type WorkspaceConfig = v.InferOutput<typeof Config>;
+export function calendarBackend(config: WorkspaceConfig) {
+  return config.calendar?.backend ?? "mcp";
+}
 export function personaDevices(config: WorkspaceConfig, persona: string) {
   return new Map(
     Object.entries(config.personas?.[persona]?.devices ?? {}).map(([name, grant]) => [
