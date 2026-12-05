@@ -13,7 +13,7 @@ import { YAML } from "zx";
 import { skillChange, writtenSkills } from "./skill-tools.ts";
 import { modelJudge } from "./judge.ts";
 import { PhoneError, phoneSession } from "./phone.ts";
-import gate, { calendarDecision, decide } from "./gate.ts";
+import gate, { calendarDecision, decide } from "./gate/index.ts";
 import { cliArgs } from "./trusted-tools.ts";
 
 const action = (name: string, args = {}) => decide(name, args, ["peer"])?.[0] ?? "judge";

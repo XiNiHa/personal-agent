@@ -1,6 +1,7 @@
 import type { ExtensionContext, ToolResultEvent } from "@earendil-works/pi-coding-agent";
 import * as v from "valibot";
 import { parse } from "../tools/lib/parse.ts";
+import { record, type Decider } from "./gate/decider.ts";
 import type { judgeSession, Rule } from "./judge.ts";
 
 export function browserTool(name: string) {
@@ -212,6 +213,17 @@ export function browserSession(judge: ReturnType<typeof judgeSession>, profile?:
       if (!validAction && !validNavigation && !validDialog && !validScript)
         return ["ask", "Browser tool needs approval", JSON.stringify(call, null, 2)];
       return judge.decide(call, ctx);
+    },
+  };
+}
+
+export function browserDecider(browser: ReturnType<typeof browserSession>): Decider {
+  return {
+    family: "browser",
+    claims: ({ name }) => browserTool(name) !== undefined,
+    async decide({ name, input, ctx }) {
+      const args = record(input);
+      return { rule: await browser.decide(browserTool(name)!, args, ctx), audited: true };
     },
   };
 }

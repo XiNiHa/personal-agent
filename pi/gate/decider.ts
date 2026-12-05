@@ -1,0 +1,47 @@
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import * as v from "valibot";
+import { parse } from "../../tools/lib/parse.ts";
+import type { Rule } from "../judge.ts";
+
+export type Args = Record<string, unknown>;
+
+export type Call = {
+  name: string;
+  id: string;
+  // "" for a tool that is not the host's.
+  hostTool: string;
+  input: unknown;
+  ctx: ExtensionContext;
+};
+
+const argsRecord = v.custom<Args>(
+  (value) => typeof value === "object" && value !== null && !Array.isArray(value),
+);
+
+export function record(input: unknown): Args {
+  return parse(argsRecord, input, "arguments");
+}
+
+export type Claim = {
+  // Without a rule the judge decides.
+  rule?: Rule;
+  // Keeps the rule's text for the card's reason line and the audit entry.
+  audited?: boolean;
+  card?: (ask: (body: string) => Promise<boolean>) => Promise<boolean>;
+  // Asked just before the call is let through: why it has to be blocked after all.
+  changed?: () => string | undefined;
+  allowed?: (id: string) => void;
+};
+
+// The first decider to claim a call settles it and no other runs, so what a decider throws
+// blocks only a call of its own family.
+export type Decider = {
+  family: string;
+  claims(call: Call): boolean;
+  // Called before the gate first yields, so the decision is made on the state the call arrived in.
+  decide(call: Call): Claim | Promise<Claim>;
+};
+
+export function claimant(deciders: Decider[], call: Call) {
+  return deciders.find((decider) => decider.claims(call));
+}

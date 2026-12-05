@@ -174,4 +174,4 @@ fi
 system_prompt="$(<"$harness/pi/system.md")" || fail "cannot read $harness/pi/system.md"
 [[ "$system_prompt" =~ [^[:space:]] ]] || fail "$harness/pi/system.md is empty"
 exec bwrap "${args[@]}" --chdir "$work" -- "$harness/node_modules/.bin/pi" \
-  "${skill_args[@]}" --system-prompt "$system_prompt" -e "$harness/pi/gate.ts" "${pi_args[@]}"
+  "${skill_args[@]}" --system-prompt "$system_prompt" -e "$harness/pi/gate/index.ts" "${pi_args[@]}"

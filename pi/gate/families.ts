@@ -1,0 +1,30 @@
+import { staticTable } from "./allowlist.ts";
+import { browserDecider, type browserSession } from "../browser-gate.ts";
+import type { Decider } from "./decider.ts";
+import { calendarDecider } from "../google-calendar.ts";
+import type { judgeSession } from "../judge.ts";
+import { deviceDecider, phoneDecider, type phoneSession } from "../phone.ts";
+import type { skillApprovals } from "../skill-tools.ts";
+
+type Session = {
+  approver: ReturnType<typeof judgeSession>;
+  browser: ReturnType<typeof browserSession>;
+  phone?: ReturnType<typeof phoneSession>;
+};
+
+// The static table claims whatever is left, so it comes last.
+export function families(
+  session: Session,
+  skills: ReturnType<typeof skillApprovals>,
+  root?: string,
+  persona?: string,
+): Decider[] {
+  return [
+    skills.decider(session.approver),
+    browserDecider(session.browser),
+    calendarDecider(root, persona),
+    phoneDecider(session),
+    deviceDecider(session),
+    staticTable,
+  ];
+}

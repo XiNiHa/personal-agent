@@ -1,4 +1,8 @@
-import type { ExtensionAPI, ToolDefinition } from "@earendil-works/pi-coding-agent";
+import type {
+  ExtensionAPI,
+  ExtensionContext,
+  ToolDefinition,
+} from "@earendil-works/pi-coding-agent";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
@@ -18,6 +22,7 @@ import {
 import { join } from "node:path";
 import * as v from "valibot";
 import { parse } from "../tools/lib/parse.ts";
+import { record, type Decider } from "./gate/decider.ts";
 
 const skillName = v.pipe(v.string(), v.maxLength(64), v.regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/u));
 const remove = v.strictObject({ name: skillName });
@@ -32,8 +37,10 @@ const save = v.strictObject({
   instructions: v.pipe(v.string(), v.nonEmpty(), v.maxLength(20000)),
 });
 
+export const skillTools: readonly string[] = Object.freeze(["save_skill", "remove_skill"]);
+
 export function isSkillTool(tool: string) {
-  return tool === "save_skill" || tool === "remove_skill";
+  return skillTools.includes(tool);
 }
 
 export function skillChange(tool: string, raw: unknown) {
@@ -211,4 +218,58 @@ export function registerSkillTools(
       },
     });
   }
+}
+
+export function skillApprovals(pi: ExtensionAPI, skills?: ReturnType<typeof writtenSkills>) {
+  const approvals = new Map<string, { change: Change; expected?: boolean }>();
+  if (skills)
+    registerSkillTools(pi, (id, tool, args) => {
+      const approval = approvals.get(id);
+      approvals.delete(id);
+      const change = skillChange(tool, args);
+      if (
+        !approval ||
+        change.name !== approval.change.name ||
+        change.document !== approval.change.document
+      )
+        throw new Error("No matching skill approval for this call.");
+      return skills.apply(approval.change, approval.expected);
+    });
+  return {
+    clear() {
+      approvals.clear();
+    },
+    decider(judge: { scheduled(ctx: ExtensionContext): boolean }): Decider {
+      return {
+        family: "skills",
+        claims: ({ name }) => isSkillTool(name),
+        decide({ name, input, ctx }) {
+          const args = record(input);
+          if (!skills || judge.scheduled(ctx))
+            return {
+              rule: [
+                "block",
+                "Skills can only change in an owner conversation in a persona session.",
+              ],
+            };
+          const change = skillChange(name, args);
+          let expected: boolean | undefined;
+          return {
+            // A document is shown as a draft file. A removal gets the usual card.
+            card:
+              change.document === undefined
+                ? undefined
+                : async (ask) => {
+                    const card = await skills.confirm(change, ask);
+                    expected = card.exists;
+                    return card.approved;
+                  },
+            allowed(id) {
+              approvals.set(id, { change, expected });
+            },
+          };
+        },
+      };
+    },
+  };
 }

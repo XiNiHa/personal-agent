@@ -10,7 +10,14 @@ import { calendarCall, eventTypes, readCalendar } from "../tools/lib/calendar-ap
 import { credentials } from "../tools/lib/calendar-auth.ts";
 import { request } from "../tools/lib/mcp-stateless.ts";
 import { parse } from "../tools/lib/parse.ts";
-import { calendarBackend, nearestWorkspace, workspaceConfig } from "../tools/lib/workspace.ts";
+import {
+  calendarBackend,
+  nearestWorkspace,
+  PersonaName,
+  workspaceConfig,
+} from "../tools/lib/workspace.ts";
+import type { Decider } from "./gate/decider.ts";
+import type { Rule } from "./judge.ts";
 
 const batchWindowMs = 300;
 const listTimeoutMs = 8000;
@@ -176,6 +183,42 @@ const apiTools = [
     required: ["eventId"],
   },
 ] as const;
+
+export async function calendarDecision(
+  name: string,
+  args: unknown,
+  root?: string,
+  persona?: string,
+): Promise<Rule> {
+  if (!root || !v.is(PersonaName, persona)) return ["block", "Calendar requires a persona session"];
+  if (!v.is(calendarCall, { name, args })) return ["block", "Invalid calendar arguments"];
+  const call = parse(calendarCall, { name, args }, "calendar arguments");
+  if (call.name === "calendar_list_calendars")
+    return [
+      "ask",
+      "Calendar list",
+      "List the calendars in the owner's Google Calendar, including ones other people share with the owner.",
+    ];
+  const id = call.args.calendarId ?? "primary";
+  const config = await workspaceConfig(root).catch(() => undefined);
+  if (config?.personas?.[persona]?.calendar?.read_without_asking?.includes(id))
+    return ["allow", "Listed calendar"];
+  return [
+    "ask",
+    "Calendar not listed",
+    `Read events from the calendar ${JSON.stringify(id)}, which is not on this assistant's list of calendars it reads without asking.`,
+  ];
+}
+
+export function calendarDecider(root?: string, persona?: string): Decider {
+  return {
+    family: "calendar",
+    claims: ({ name }) => name.startsWith("calendar_"),
+    async decide({ name, input }) {
+      return { rule: await calendarDecision(name, input, root, persona), audited: true };
+    },
+  };
+}
 
 export default function calendar(
   pi: ExtensionAPI,

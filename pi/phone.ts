@@ -14,6 +14,8 @@ import { parse } from "../tools/lib/parse.ts";
 import { PackageName, type personaDevices } from "../tools/lib/workspace.ts";
 import { adbShell } from "./adb.ts";
 import { markPoint, maxPngBytes } from "./png-mark.ts";
+import { decide } from "./gate/allowlist.ts";
+import { record, type Decider } from "./gate/decider.ts";
 import { appRules } from "./judge-input.ts";
 import type { judgeSession, Rule } from "./judge.ts";
 
@@ -493,7 +495,11 @@ export function phoneSession(
       };
     }
   }
-  function hostDecision(tool: string, args: unknown, scheduled = false): Rule | undefined {
+  function hostDecision(
+    tool: string,
+    args: unknown,
+    scheduled: boolean | (() => boolean) = false,
+  ): Rule | undefined {
     if (tool === "device_list" && grantedIds.size && v.is(listArgs, args))
       return ["allow", "List granted Android devices"];
     if (tool === "device_open") {
@@ -501,7 +507,7 @@ export function phoneSession(
       if (id) {
         const owned = [...grants].filter(([, g]) => g.id === id && g.ask);
         if (!owned.length) return ["allow", "Granted Android device"];
-        if (scheduled)
+        if (typeof scheduled === "function" ? scheduled() : scheduled)
           return [
             "block",
             "This is the owner's own phone. It cannot be opened in a scheduled run.",
@@ -833,4 +839,51 @@ export function registerPhone(
     } as ToolDefinition["parameters"],
     execute,
   });
+}
+
+type Holder = {
+  phone?: ReturnType<typeof phoneSession>;
+  approver: Pick<ReturnType<typeof judgeSession>, "scheduled">;
+};
+
+export function phoneDecider(session: Holder): Decider {
+  return {
+    family: "phone",
+    claims: ({ name }) => name === "phone",
+    async decide({ input, ctx }) {
+      const args = record(input);
+      const phone = await session.phone?.decide(args, ctx);
+      return {
+        rule: phone?.rule ?? ["block", "No device grant."],
+        audited: true,
+        allowed: phone?.approve,
+      };
+    },
+  };
+}
+
+const deviceTools = ["device_list", "device_open", "device_close"];
+
+export function deviceDecider(session: Holder): Decider {
+  return {
+    family: "device",
+    claims: ({ hostTool }) => deviceTools.includes(hostTool),
+    decide({ name, hostTool, input, ctx }) {
+      const args = record(input);
+      const scheduled = () => session.approver.scheduled(ctx);
+      // The session gets its phone while it starts, so the phone is looked up each time.
+      const rule = () =>
+        session.phone?.hostDecision(hostTool, args, scheduled) ?? decide(name, args);
+      const ruled = rule();
+      return {
+        rule: ruled,
+        // The device list and the bindings can change while a call is reviewed.
+        changed: () =>
+          JSON.stringify(rule()) === JSON.stringify(ruled)
+            ? undefined
+            : "The devices changed while this call was being reviewed. Send the call again.",
+        allowed: hostTool === "device_open" ? (id) => session.phone?.opened(id, args) : undefined,
+      };
+    },
+  };
 }

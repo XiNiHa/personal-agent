@@ -4,7 +4,7 @@ import { mkdtemp, mkdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import gate from "./gate.ts";
+import gate from "./gate/index.ts";
 import { judgeInput, transcript } from "./judge-input.ts";
 import { JudgeImageUnsupported, modelJudge, judgeSession } from "./judge.ts";
 

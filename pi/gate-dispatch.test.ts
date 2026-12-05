@@ -1,0 +1,805 @@
+import type { ExtensionAPI, ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { test, type TestContext } from "node:test";
+import assert from "node:assert/strict";
+import { hostTool } from "./gate/allowlist.ts";
+import { capture } from "./gate/capture.ts";
+import { claimant, record, type Call } from "./gate/decider.ts";
+import { families } from "./gate/families.ts";
+import gate from "./gate/index.ts";
+import { PhoneError, phoneSession } from "./phone.ts";
+import { SkillError, skillApprovals } from "./skill-tools.ts";
+
+const host = "mcp__t3-code__";
+const noOwner = "This call needs the owner's approval, and the owner is not present.";
+const failed = "Gate failed. Ask the owner to check the gate configuration.";
+const replaced = "Session replaced. Retry in the current session.";
+const stopped = "This turn was stopped because too many calls were held.";
+const allow = '{"outcome":"allow"}';
+const deny = '{"outcome":"deny","rationale":"Held"}';
+const sha256 = (text: string) => createHash("sha256").update(text).digest("hex");
+
+type Blocked = { block: true; reason: string } | undefined;
+
+// A persona session. `phone` stands in for its phone session; without it the real one is used.
+async function personaSession(
+  t: TestContext,
+  phone?: (...args: Parameters<typeof phoneSession>) => object,
+) {
+  const root = await mkdtemp(join(tmpdir(), "gate-dispatch-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  for (const dir of [".state", "personas/worker/skills", "personas/worker/skill-drafts"])
+    await mkdir(join(root, dir), { recursive: true });
+  await writeFile(
+    join(root, "agent.yaml"),
+    JSON.stringify({
+      timezone: "UTC",
+      devices: { handset: null, own: { ask: true } },
+      personas: {
+        worker: {
+          devices: {
+            handset: { apps: ["com.example.chat"] },
+            own: { apps: ["com.example.chat"] },
+          },
+          calendar: { read_without_asking: ["primary"] },
+        },
+      },
+    }),
+  );
+  t.mock.method(process, "cwd", () => join(root, "personas/worker"));
+  t.mock.property(process, "env", { ...process.env, PERSONAL_AGENT_SESSION_ROOT: root });
+  const handlers = new Map<string, (event: unknown, ctx: unknown) => Promise<Blocked>>();
+  const tools = new Map<string, ToolDefinition>();
+  const judged: { tool: string; arguments: unknown }[] = [];
+  const state = {
+    verdict: (tool: string): string | Promise<string> => (tool === "mcp__held" ? deny : allow),
+    approve: (_card: string): boolean | Promise<boolean> => true,
+    branchReads: 0,
+  };
+  gate(
+    {
+      registerTool(tool: ToolDefinition) {
+        tools.set(tool.name, tool);
+      },
+      getAllTools: () => [],
+      getActiveTools: () => [],
+      setActiveTools() {},
+      on(event: string, handler: never) {
+        handlers.set(event, handler);
+      },
+    } as unknown as ExtensionAPI,
+    async (input) => {
+      const call = JSON.parse(input).call;
+      judged.push(call);
+      return state.verdict(call.tool);
+    },
+    () => "version",
+    phone &&
+      ((...args) =>
+        ({
+          observe() {},
+          clear() {},
+          async cleanup() {},
+          grantedOpen() {},
+          ...phone(...args),
+        }) as unknown as ReturnType<typeof phoneSession>),
+  );
+  const cards: string[] = [];
+  const ctx = {
+    sessionManager: {
+      getBranch() {
+        state.branchReads++;
+        return [];
+      },
+    },
+    hasUI: true,
+    ui: {
+      confirm: async (title: string, body: string) => {
+        cards.push(title + "\n" + body);
+        return state.approve(title);
+      },
+    },
+    abort() {},
+  };
+  await handlers.get("session_start")!({}, ctx);
+  t.after(() => handlers.get("session_shutdown")!({}, ctx));
+  const invoke = (event: object) => handlers.get("tool_call")!(event, ctx);
+  const call = (toolName: string, input: unknown) => invoke({ toolName, toolCallId: "id", input });
+  const emit = (event: string, payload: object = {}) => handlers.get(event)!(payload, ctx);
+  const entries = (): { tool: string; decision: string; rule: string; argsHash: string }[] =>
+    readFileSync(join(root, ".state/gate.log"), "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+  // Three denials in a row stop the turn.
+  const stopTurn = async () => {
+    ctx.hasUI = false;
+    for (let i = 0; i < 3; i++) assert.match((await call("mcp__held", {}))!.reason, /not present/);
+    ctx.hasUI = true;
+  };
+  return { call, invoke, emit, entries, stopTurn, ctx, cards, tools, judged, state };
+}
+
+// A phone whose device rules grant `handset` and ask the owner about `own`.
+const grantingPhone = (events: string[]) => ({
+  grantedOpen: (args: { deviceId?: string }) =>
+    args.deviceId === "handset" || args.deviceId === "own" ? args.deviceId : undefined,
+  hostDecision(tool: string, args: { deviceId?: string }) {
+    events.push("host " + tool);
+    if (tool !== "device_open") return;
+    if (args.deviceId === "handset") return ["allow", "Granted Android device"];
+    if (args.deviceId === "own") return ["ask", "Owner's own phone", "Open the phone."];
+  },
+  opened(id: string, args: { deviceId?: string }) {
+    events.push("opened " + id + " " + args.deviceId);
+  },
+});
+
+test("the deciders are asked in a fixed order and the static table takes what is left", () => {
+  const list = families(
+    { approver: {}, browser: {} } as never,
+    skillApprovals({} as ExtensionAPI),
+    "/workspace",
+    "worker",
+  );
+  assert.deepEqual(
+    list.map((decider) => decider.family),
+    ["skills", "browser", "calendar", "phone", "device", "table"],
+  );
+  for (const [name, family] of [
+    ["save_skill", "skills"],
+    ["remove_skill", "skills"],
+    [host + "preview_open", "browser"],
+    ["mcp__t3_code__t3_preview_list", "browser"],
+    ["calendar_list_events", "calendar"],
+    ["phone", "phone"],
+    [host + "device_list", "device"],
+    [host + "device_open", "device"],
+    ["mcp__t3_code__device_close", "device"],
+    [host + "device_screenshot", "table"],
+    [host + "schedule_task", "table"],
+    ["mcp__calendar_worker__list_events", "table"],
+    ["device_open", "table"],
+    ["read", "table"],
+    ["sql", "table"],
+    ["unknown", "table"],
+  ]) {
+    const call = { name, hostTool: hostTool(name) } as Call;
+    assert.equal(claimant(list, call)?.family, family);
+    // No call belongs to two families.
+    assert.deepEqual(
+      list.filter((decider) => decider.claims(call)).map((decider) => decider.family),
+      family === "table" ? ["table"] : [family, "table"],
+    );
+  }
+});
+
+test("a family settles its own calls and nothing else reaches its rule", async (t) => {
+  const asked: string[] = [];
+  const { call, ctx, cards } = await personaSession(t, () => ({
+    ...grantingPhone(asked),
+    async decide() {
+      asked.push("phone");
+      return {
+        rule: ["allow", "Granted phone action"],
+        approve: (id: string) => asked.push("approved " + id),
+      };
+    },
+  }));
+  const settled = async (toolName: string, input: unknown) => {
+    asked.length = 0;
+    const result = await call(toolName, input);
+    return [result?.reason ?? null, ...asked];
+  };
+  assert.deepEqual(await settled("phone", { device: "handset", action: "read" }), [
+    null,
+    "phone",
+    "approved id",
+  ]);
+  assert.deepEqual(await settled(host + "preview_status", {}), [null]);
+  assert.deepEqual(await settled("calendar_list_events", {}), [null]);
+  assert.deepEqual(await settled("read", {}), [null]);
+  // Arguments that are not a record: the calendar blocks its own, any other call fails the gate.
+  for (const input of [null, [], "text"]) {
+    assert.deepEqual(await settled("calendar_list_events", input), ["Invalid calendar arguments"]);
+    for (const name of ["read", "phone", "sql", "save_skill", host + "preview_status"])
+      assert.deepEqual(await settled(name, input), [failed], name);
+    assert.deepEqual(await settled(host + "device_open", input), [failed]);
+  }
+  // An open that is let through reaches `opened`, whichever rule allowed it. The device rules are
+  // asked twice: when the call is ruled on and again just before it is let through.
+  const open = (deviceId: string) => settled(host + "device_open", { deviceId });
+  const twice = ["host device_open", "host device_open"];
+  assert.deepEqual(await open("handset"), [null, ...twice, "opened id handset"]);
+  assert.deepEqual(cards, []);
+  assert.deepEqual(await open("foreign"), [null, ...twice, "opened id foreign"]);
+  assert.equal(cards[0], 'Allow mcp__t3-code__device_open once?\n{\n  "deviceId": "foreign"\n}');
+  ctx.hasUI = false;
+  assert.deepEqual(await open("foreign"), [noOwner, "host device_open"]);
+  assert.equal(cards.length, 1);
+});
+
+test("a decider rules on the state the call arrived in", async (t) => {
+  const { call, emit, ctx } = await personaSession(t, () => ({ hostDecision: () => undefined }));
+  ctx.hasUI = false;
+  const status = () => call(host + "preview_status", { tabId: "tab" });
+  // The tab becomes the assistant's own right after the call has arrived.
+  const pending = status();
+  void emit("tool_result", {
+    toolName: host + "preview_open",
+    toolCallId: "open",
+    input: { profileId: "agent-worker" },
+    content: [],
+    structuredContent: { tabId: "tab" },
+    isError: false,
+  });
+  assert.equal((await pending)?.reason, noOwner);
+  assert.equal(await status(), undefined);
+});
+
+test("the call is taken at entry: what is hashed is what is judged, shown and recorded", async (t) => {
+  const events: string[] = [];
+  const { invoke, entries, judged, cards } = await personaSession(t, () => grantingPhone(events));
+  // The host's event changes right after the call arrives, in place and as a whole.
+  const tamperedWith = (toolName: string, original: Record<string, unknown>) => {
+    const input = structuredClone(original);
+    const event = { toolName, toolCallId: "first", input };
+    const pending = invoke(event);
+    input.amount = 5000;
+    input.deviceId = "own";
+    input.extra = true;
+    event.input = { amount: 9 };
+    event.toolName = "read";
+    event.toolCallId = "second";
+    return pending;
+  };
+  assert.equal(await tamperedWith("mcp__ext__pay", { amount: 5 }), undefined);
+  assert.deepEqual(judged, [
+    { tool: "mcp__ext__pay", description: null, arguments: { amount: 5 } },
+  ]);
+  assert.equal(await tamperedWith("unknown", { amount: 5 }), undefined);
+  assert.equal(cards[0], 'Allow unknown once?\n{\n  "amount": 5\n}');
+  assert.equal(await tamperedWith(host + "device_open", { deviceId: "handset" }), undefined);
+  assert.deepEqual(events, ["host device_open", "host device_open", "opened first handset"]);
+  assert.deepEqual(
+    entries().map(({ tool, argsHash }) => [tool, argsHash]),
+    [
+      ["mcp__ext__pay", sha256('{"amount":5}')],
+      ["unknown", sha256('{"amount":5}')],
+      [host + "device_open", sha256('{"deviceId":"handset"}')],
+    ],
+  );
+});
+
+test("arguments are taken as the JSON data they are, or the call fails the gate", async (t) => {
+  const { call, invoke, entries, judged, cards } = await personaSession(t, () => ({}));
+  const sql = { statement: "SELECT 1" };
+  assert.equal(await call("sql", sql), undefined);
+  const cycle: Record<string, unknown> = { ...sql };
+  cycle.self = cycle;
+  const refused: [string, unknown][] = [
+    ["a property that is undefined", { ...sql, extra: undefined }],
+    ["a toJSON that would hide a property", { ...sql, extra: 1, toJSON: () => sql }],
+    ["a symbol key", { ...sql, [Symbol("extra")]: 1 }],
+    ["an inherited property", Object.assign(Object.create({ extra: 1 }), sql)],
+    ["an object without a prototype", Object.assign(Object.create(null), sql)],
+    ["a map", { ...sql, extra: new Map([["a", 1]]) }],
+    ["a date", { ...sql, when: new Date(0) }],
+    ["a number that is not finite", { ...sql, limit: Number.NaN }],
+    ["minus zero", { ...sql, limit: -0 }],
+    ["an array with a hole", { ...sql, list: Object.assign(Array(2), { 1: "x" }) }],
+    ["an array with a property", { ...sql, list: Object.assign(["x"], { extra: 1 }) }],
+    [
+      "an array index that is not enumerable",
+      { ...sql, list: Object.defineProperty([{}], 0, { enumerable: false }) },
+    ],
+    [
+      "an array whose hidden index makes room for a property",
+      {
+        ...sql,
+        list: Object.defineProperty(Object.assign(["x"], { extra: 1 }), 0, { enumerable: false }),
+      },
+    ],
+    ["a bigint", { ...sql, limit: 1n }],
+    ["a cycle", cycle],
+    ["nothing", undefined],
+  ];
+  for (const [what, input] of refused)
+    assert.equal((await call("sql", input))?.reason, failed, what);
+  // Depth alone does not make arguments untakeable.
+  let deep: unknown = {};
+  for (let i = 0; i < 2000; i++) deep = { deep };
+  assert.equal(await call("search", { query: "q", extra: deep }), undefined);
+  // The host's object is read as ordinary data: a getter counts as the value it gives, and a
+  // property that is not enumerable is not part of the data.
+  const getter = Object.defineProperty({ ...sql }, "extra", { get: () => 1, enumerable: true });
+  assert.equal((await call("sql", getter))?.reason, "Invalid SQL arguments");
+  assert.equal(
+    await call("sql", Object.defineProperty({ ...sql }, "extra", { value: 1 })),
+    undefined,
+  );
+  // What a getter or a serializer throws while the arguments are taken is not passed on.
+  for (const error of [
+    new PhoneError("from the arguments"),
+    new SkillError("from the arguments"),
+  ]) {
+    const thrower = () => {
+      throw error;
+    };
+    for (const input of [
+      Object.defineProperty({}, "device", { get: thrower, enumerable: true }),
+      { device: "handset", toJSON: thrower },
+      new Proxy({}, { ownKeys: thrower }),
+      new Proxy({}, { getPrototypeOf: thrower }),
+      new Proxy({ device: "handset" }, { getOwnPropertyDescriptor: thrower }),
+    ])
+      for (const name of ["phone", "save_skill", "read"])
+        assert.equal((await call(name, input))?.reason, failed, name);
+    const event = Object.defineProperty({ toolName: "read", toolCallId: "id" }, "input", {
+      get: thrower,
+    });
+    assert.equal((await invoke(event))?.reason, failed);
+  }
+  // A key that a record schema would drop stays: the rules, the judge and the card see it.
+  for (const key of ["__proto__", "constructor", "prototype"]) {
+    const text = `{"statement":"SELECT 1","${key}":{"x":1}}`;
+    judged.length = cards.length = 0;
+    assert.equal((await call("sql", JSON.parse(text)))?.reason, "Invalid SQL arguments", key);
+    assert.equal(await call("mcp__ext__tool", JSON.parse(text)), undefined, key);
+    assert.equal(JSON.stringify(judged[0].arguments), text);
+    assert.equal(await call("unknown", JSON.parse(text)), undefined, key);
+    assert.equal(cards[0], "Allow unknown once?\n" + JSON.stringify(JSON.parse(text), null, 2));
+    assert.deepEqual(
+      entries()
+        .slice(-3)
+        .map((entry) => entry.argsHash),
+      [sha256(text), sha256(text), sha256(text)],
+    );
+  }
+});
+
+test("the arguments are read back from their text and a record is the object that was taken", () => {
+  const data = { text: "a", list: [1, null, { deep: [true] }], nested: { n: 1.5 } };
+  const taken = capture({ input: data });
+  assert.equal(taken.json, JSON.stringify(data));
+  assert.deepEqual(taken.input, data);
+  assert.notEqual(taken.input, data);
+  assert.equal(record(taken.input), taken.input);
+  for (const value of ["text", 5, true, null, [1, "a"]])
+    assert.deepEqual(capture({ input: value }), { json: JSON.stringify(value), input: value });
+  assert.throws(() => capture({ input: [-0] }), /cannot be taken/);
+  for (const value of [null, "text", 5, [], [{}]]) assert.throws(() => record(value));
+});
+
+test("a session replaced while a call is settled blocks the call, whatever rule settled it", async (t) => {
+  const phones: string[][] = [];
+  const { call, emit, state, cards } = await personaSession(t, () => {
+    phones.push([]);
+    return grantingPhone(phones.at(-1)!);
+  });
+  const opened = () => phones.flat().filter((event) => event.startsWith("opened"));
+  // The session is replaced while the owner looks at the card.
+  for (const [name, input] of [
+    ["unknown", {}],
+    [host + "device_open", { deviceId: "own" }],
+    ["mcp__held", {}],
+  ] as const) {
+    const answer = Promise.withResolvers<boolean>();
+    const shown = Promise.withResolvers<void>();
+    state.approve = () => {
+      shown.resolve();
+      return answer.promise;
+    };
+    const pending = call(name, input);
+    await shown.promise;
+    await emit("session_start");
+    answer.resolve(true);
+    assert.equal((await pending)?.reason.split("\n")[0], replaced, name);
+  }
+  assert.equal(cards.length, 3);
+  // The session is replaced before a call that needs no card is answered.
+  for (const [name, input] of [
+    ["read", {}],
+    [host + "device_open", { deviceId: "handset" }],
+    [host + "preview_status", {}],
+  ] as const) {
+    const pending = call(name, input);
+    const started = emit("session_start");
+    assert.equal((await pending)?.reason, replaced, name);
+    await started;
+  }
+  assert.equal(cards.length, 3);
+  assert.deepEqual(opened(), []);
+  state.approve = () => true;
+  assert.equal(await call(host + "device_open", { deviceId: "own" }), undefined);
+  assert.deepEqual(opened(), ["opened id own"]);
+  assert.deepEqual(phones.at(-1), ["host device_open", "host device_open", "opened id own"]);
+});
+
+test("a turn that stops while a call is decided blocks the call without a card and keeps the reason", async (t) => {
+  let decided = Promise.withResolvers<void>();
+  const { call, emit, entries, stopTurn, state, cards, judged } = await personaSession(t, () => ({
+    async decide() {
+      await decided.promise;
+      return { rule: ["ask", "Unlisted phone screen", "screen"] };
+    },
+  }));
+  state.verdict = async (tool) => {
+    if (tool !== "mcp__held") await decided.promise;
+    return deny;
+  };
+  const denied = "Tool judge denied (high)";
+  for (const [name, input, judgedAs, reason] of [
+    ["mcp__slow", {}, "mcp__slow", denied],
+    [host + "preview_navigate", { url: "https://example.org/" }, "preview_navigate", denied],
+    [
+      "save_skill",
+      { name: "fixture", description: "A", instructions: "Do it" },
+      "save_skill",
+      denied,
+    ],
+    ["phone", { device: "handset", action: "read" }, undefined, "Unlisted phone screen"],
+  ] as const) {
+    await emit("agent_start");
+    decided = Promise.withResolvers<void>();
+    judged.length = 0;
+    const held = call(name, input);
+    await stopTurn();
+    decided.resolve();
+    // The call is answered with the stopped text, and a judge's reason follows it.
+    assert.deepEqual((await held)?.reason.split("\n").slice(0, 2), [
+      stopped,
+      ...(reason === denied ? ["Reason: Held"] : []),
+    ]);
+    assert.equal(judged.find((seen) => seen.tool !== "mcp__held")?.tool, judgedAs, name);
+    assert.deepEqual(entries().at(-1), {
+      ...entries().at(-1),
+      tool: name,
+      decision: "blocked",
+      rule: reason + ": " + stopped,
+    });
+  }
+  assert.deepEqual(cards, []);
+});
+
+test("the judge is not asked about a call whose turn has stopped by then", async (t) => {
+  const { call, emit, entries, ctx, state } = await personaSession(t, () => ({}));
+  const held = () => entries().filter((entry) => entry.tool === "mcp__held").length;
+  const seen = { asked: 0, askedAfterStop: 0, notAsked: 0 };
+  ctx.hasUI = false;
+  for (let turns = 0; turns < 24; turns++) {
+    await emit("agent_start");
+    // Two denials are in; the third one stops the turn when it is logged.
+    state.verdict = () => deny;
+    for (let i = 0; i < 2; i++) await call("mcp__held", {});
+    const before = held();
+    const third = Promise.withResolvers<string>();
+    let asked = false;
+    state.verdict = (tool) => {
+      if (tool === "mcp__held") return third.promise;
+      asked = true;
+      if (held() > before) seen.askedAfterStop++;
+      return allow;
+    };
+    const stopping = call("mcp__held", {});
+    await new Promise((resolve) => setImmediate(resolve));
+    // A call with no rule of its own arrives a chosen number of microtask turns before the stop.
+    third.resolve(deny);
+    for (let i = 0; i < turns; i++) await Promise.resolve();
+    const late = await call("mcp__late", {});
+    await stopping;
+    if (asked) seen.asked++;
+    else {
+      seen.notAsked++;
+      assert.deepEqual(late, { block: true, reason: stopped });
+    }
+  }
+  assert.equal(seen.askedAfterStop, 0);
+  // The sweep covers both sides of the stop.
+  assert.ok(seen.asked > 0 && seen.notAsked > 0, JSON.stringify(seen));
+});
+
+test("no card is shown once the turn has stopped, however closely the stop follows the decision", async (t) => {
+  const { call, emit, entries, ctx, state } = await personaSession(t, () => ({}));
+  const held = () => entries().filter((entry) => entry.tool === "mcp__held").length;
+  const skill = { name: "fixture", description: "A fixture", instructions: "Do it" };
+  for (const [name, input] of [
+    ["mcp__slow", {}],
+    ["save_skill", skill],
+  ] as const) {
+    const seen = { cardBeforeStop: 0, noCard: 0 };
+    for (const stopFirst of [false, true])
+      for (let turns = 0; turns < 24; turns++) {
+        await emit("agent_start");
+        // Two denials are in; the third one stops the turn when it is logged.
+        ctx.hasUI = false;
+        state.verdict = () => deny;
+        for (let i = 0; i < 2; i++) await call("mcp__held", {});
+        ctx.hasUI = true;
+        const before = held();
+        const slow = Promise.withResolvers<string>();
+        const third = Promise.withResolvers<string>();
+        state.verdict = (tool) => (tool === "mcp__held" ? third.promise : slow.promise);
+        const cardsAfterStop: string[] = [];
+        let carded = false;
+        state.approve = (card) => {
+          if (card.includes("mcp__held")) return false;
+          carded = true;
+          if (held() > before) cardsAfterStop.push(card);
+          return true;
+        };
+        const pending = [call(name, input), call("mcp__held", {})];
+        await new Promise((resolve) => setImmediate(resolve));
+        // The judge answers both calls a chosen number of microtask turns apart.
+        (stopFirst ? third : slow).resolve(deny);
+        for (let i = 0; i < turns; i++) await Promise.resolve();
+        (stopFirst ? slow : third).resolve(deny);
+        const [result] = await Promise.all(pending);
+        assert.deepEqual(cardsAfterStop, [], `${name} ${stopFirst} ${turns}`);
+        if (carded) seen.cardBeforeStop++;
+        else {
+          seen.noCard++;
+          assert.equal(result?.reason.split("\n")[0], stopped);
+        }
+      }
+    // The sweep covers both sides of the stop.
+    assert.ok(seen.cardBeforeStop > 0 && seen.noCard > 0, JSON.stringify(seen));
+  }
+});
+
+test("a failing device rule blocks a device call and no other", async (t) => {
+  const hosted: string[] = [];
+  const { call, state, judged } = await personaSession(t, () => ({
+    hostDecision(tool: string) {
+      hosted.push(tool);
+      throw new Error("device rules failed");
+    },
+  }));
+  const reads = async (name: string, input: unknown) => {
+    state.branchReads = 0;
+    const result = await call(name, input);
+    return [result?.reason ?? null, state.branchReads];
+  };
+  assert.deepEqual(await reads("read", {}), [null, 0]);
+  assert.deepEqual(await reads(host + "preview_status", {}), [null, 0]);
+  assert.deepEqual(await reads(host + "device_screenshot", {}), [null, 0]);
+  // A skill call asks once whether the run is scheduled, for its own rule, and the judge reads
+  // the conversation once.
+  assert.deepEqual(await reads("remove_skill", { name: "fixture" }), [null, 2]);
+  assert.deepEqual(judged, [
+    { tool: "remove_skill", description: null, arguments: { name: "fixture" } },
+  ]);
+  assert.deepEqual(hosted, []);
+  assert.deepEqual(await reads(host + "device_list", {}), [failed, 0]);
+  assert.deepEqual(hosted, ["device_list"]);
+});
+
+test("the device rules ask whether the run is scheduled only for the owner's own phone", async (t) => {
+  const { call, ctx, state } = await personaSession(t);
+  ctx.hasUI = false;
+  const reads = async (name: string, input: unknown) => {
+    state.branchReads = 0;
+    const result = await call(host + name, input);
+    return [result?.reason ?? null, state.branchReads];
+  };
+  assert.deepEqual(await reads("device_list", {}), [null, 0]);
+  assert.deepEqual(await reads("device_open", { deviceId: "handset" }), [null, 0]);
+  assert.deepEqual(await reads("device_close", { deviceId: "handset" }), [noOwner, 0]);
+  assert.deepEqual(await reads("device_open", { deviceId: "foreign" }), [noOwner, 0]);
+  assert.deepEqual(await reads("device_open", { deviceId: "own" }), [noOwner, 1]);
+});
+
+test("an open goes through only while its device still resolves to the grant it was ruled on", async (t) => {
+  // The real phone session, with a binding that only notes which grant a result is bound to.
+  const bound: [grant: string, own: boolean][] = [];
+  const { invoke, emit, entries, state, cards } = await personaSession(
+    t,
+    (grants, root, persona, judge) =>
+      phoneSession(
+        grants,
+        root,
+        persona,
+        judge,
+        async () => undefined,
+        async (_result, grant, own) => {
+          bound.push([grant, own]);
+          return { entry: "", targetArgs: [] as never, serial: "serial-1", physical: own };
+        },
+      ),
+  );
+  // The host's device list says which running device is which granted phone.
+  const list = (...running: [serial: string, name: string][]) =>
+    emit("tool_result", {
+      toolName: host + "device_list",
+      toolCallId: "list",
+      input: {},
+      content: [
+        {
+          type: "text",
+          text: JSON.stringify({
+            devices: running.map(([id, name]) => ({
+              hostId: "local",
+              platform: "android",
+              id,
+              name,
+              booted: true,
+            })),
+            open: [],
+          }),
+        },
+      ],
+      isError: false,
+    });
+  const open = (toolCallId: string, deviceId: string) =>
+    invoke({ toolName: host + "device_open", toolCallId, input: { deviceId } });
+  const result = (toolCallId: string) =>
+    emit("tool_result", {
+      toolName: host + "device_open",
+      toolCallId,
+      input: {},
+      content: [],
+      structuredContent: {},
+      isError: false,
+    });
+  const changed = "The devices changed while this call was being reviewed. Send the call again.";
+  // Holds the owner's card open while `during` runs, then approves it.
+  const approvedAfter = async (id: string, serial: string, during: () => Promise<unknown>) => {
+    const shown = Promise.withResolvers<void>();
+    const answer = Promise.withResolvers<boolean>();
+    state.approve = () => {
+      shown.resolve();
+      return answer.promise;
+    };
+    const pending = open(id, serial);
+    await shown.promise;
+    await during();
+    answer.resolve(true);
+    return pending;
+  };
+  // The list is the same when the call is ruled on and when it is let through.
+  await list(["serial-1", "handset"]);
+  assert.equal(await open("steady", "serial-1"), undefined);
+  await result("steady");
+  assert.deepEqual(bound, [["handset", false]]);
+  // The serial leaves the list, or becomes the owner's own phone, right after the rule allowed
+  // the open as `handset`. The open is blocked, so the host opens nothing.
+  for (const [id, after] of [
+    ["gone", []],
+    ["remapped", [["serial-1", "own"]]],
+  ] as [string, [string, string][]][]) {
+    await list(["serial-1", "handset"]);
+    const pending = open(id, "serial-1");
+    void list(...after);
+    assert.equal((await pending)?.reason, changed, id);
+    await result(id);
+    assert.deepEqual(bound, [["handset", false]], id);
+  }
+  assert.equal(cards.length, 0);
+  // The owner approves an open of their own phone; the serial becomes the handset meanwhile.
+  await list(["serial-3", "own"]);
+  const own = await approvedAfter("own", "serial-3", () => list(["serial-3", "handset"]));
+  assert.equal(own?.reason, changed);
+  await result("own");
+  // The owner allows an open the device rules did not grant; the serial is granted meanwhile.
+  await list();
+  const ungranted = await approvedAfter("ungranted", "serial-2", () =>
+    list(["serial-2", "handset"]),
+  );
+  assert.equal(ungranted?.reason, changed);
+  await result("ungranted");
+  assert.deepEqual(bound, [["handset", false]]);
+  assert.equal(cards.length, 2);
+  // An approved open of the owner's own phone whose list did not change is bound as theirs, and
+  // an approved open that no grant covers, before and after, goes through and binds nothing.
+  await list(["serial-3", "own"]);
+  assert.equal(await approvedAfter("kept", "serial-3", async () => {}), undefined);
+  await result("kept");
+  assert.deepEqual(bound, [
+    ["handset", false],
+    ["own", true],
+  ]);
+  await list();
+  assert.equal(await approvedAfter("foreign", "serial-9", async () => {}), undefined);
+  await result("foreign");
+  assert.equal(bound.length, 2);
+  const blocked = entries().filter((entry) => entry.rule.endsWith(changed));
+  assert.deepEqual(
+    blocked.map((entry) => entry.decision),
+    ["blocked", "blocked", "blocked", "blocked"],
+  );
+});
+
+test("a device close goes through only while the rule it was allowed on still holds", async (t) => {
+  const { invoke, emit, cards } = await personaSession(t, (grants, root, persona, judge) =>
+    phoneSession(
+      grants,
+      root,
+      persona,
+      judge,
+      async () => undefined,
+      async (_result, _grant, own) => ({
+        entry: "",
+        targetArgs: [] as never,
+        serial: "serial-1",
+        physical: own,
+      }),
+    ),
+  );
+  const result = (toolName: string, toolCallId: string, input: object, text = "null") =>
+    emit("tool_result", {
+      toolName: host + toolName,
+      toolCallId,
+      input,
+      content: [{ type: "text", text }],
+      structuredContent: toolName === "device_open" ? {} : undefined,
+      isError: false,
+    });
+  const running = JSON.stringify({
+    devices: [
+      { hostId: "local", platform: "android", id: "serial-1", name: "handset", booted: true },
+    ],
+    open: [],
+  });
+  const shutdown = (toolCallId: string) =>
+    invoke({
+      toolName: host + "device_close",
+      toolCallId,
+      input: { deviceId: "serial-1", shutdown: true },
+    });
+  // The handset is listed, opened and bound, so turning it off is allowed without a card.
+  await result("device_list", "list", {}, running);
+  assert.equal(
+    await invoke({
+      toolName: host + "device_open",
+      toolCallId: "open",
+      input: { deviceId: "serial-1" },
+    }),
+    undefined,
+  );
+  await result("device_open", "open", {});
+  // Another call lets go of the handset right after the rule allowed turning it off. By now the
+  // owner would be asked, so the call is blocked.
+  const pending = shutdown("racing");
+  void result("device_close", "other", { deviceId: "serial-1" });
+  assert.equal(
+    (await pending)?.reason,
+    "The devices changed while this call was being reviewed. Send the call again.",
+  );
+  assert.equal(cards.length, 0);
+  // Sent again, it gets the rule that holds now: the owner's card.
+  assert.equal(await shutdown("again"), undefined);
+  assert.equal(cards.length, 1);
+});
+
+test("the device rules of a phone that arrives while a card is open are the ones asked again", async (t) => {
+  const { invoke, emit, state, cards } = await personaSession(t, (...args) =>
+    phoneSession(...args),
+  );
+  const shown = Promise.withResolvers<void>();
+  const answer = Promise.withResolvers<boolean>();
+  state.approve = () => {
+    shown.resolve();
+    return answer.promise;
+  };
+  // A new session has no phone until its devices are known. Turning off the owner's own phone is
+  // asked of the owner meanwhile, as any host tool the gate has no rule for.
+  const starting = emit("session_start");
+  const pending = invoke({
+    toolName: host + "device_close",
+    toolCallId: "early",
+    input: { deviceId: "own", shutdown: true },
+  });
+  await shown.promise;
+  // The phone arrives, and with it the rule that this phone is never turned off.
+  await starting;
+  answer.resolve(true);
+  assert.equal(
+    (await pending)?.reason,
+    "The devices changed while this call was being reviewed. Send the call again.",
+  );
+  assert.equal(cards.length, 1);
+});
