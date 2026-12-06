@@ -418,7 +418,11 @@ test("tool routing, session context, browser snapshots and private audit", async
   };
   await handlers.get("before_agent_start")!(
     {},
-    { ...ctx, sessionManager: { getBranch: () => messages.slice(0, 1) } },
+    {
+      ...ctx,
+      getContextUsage: () => undefined,
+      sessionManager: { getSessionId: () => "session", getBranch: () => messages.slice(0, 1) },
+    },
   );
   ctx.hasUI = true;
   assert.equal(await invoke("read"), undefined);

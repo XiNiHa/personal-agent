@@ -21,6 +21,7 @@ import { askedAnswer, requestDecider } from "../requests.ts";
 import { sandboxTools } from "../sandbox-tools.ts";
 import { SkillError, skillApprovals, writtenSkills } from "../skill-tools.ts";
 import { trustedTools } from "../trusted-tools.ts";
+import { runRecord } from "./run-record.ts";
 import { stopped, turnBreaker } from "./turn-breaker.ts";
 
 export { calendarDecision, decide };
@@ -89,7 +90,6 @@ export default function gate(
 ) {
   const harness = versionCheck(readVersion);
   const polling = idlePolling(harness);
-  pi.on("agent_settled", () => polling.agentSettled());
   const root = process.env.PERSONAL_AGENT_SESSION_ROOT || undefined;
   const log = join(root ? join(root, ".state") : getAgentDir(), "gate.log");
   const cwd = process.cwd();
@@ -97,8 +97,21 @@ export default function gate(
     root && dirname(cwd) === join(root, "personas") ? "agent-" + basename(cwd) : undefined;
   const persona = profile ? basename(cwd) : undefined;
   const startSession = () => {
-    const approver = judgeSession(judge ?? modelJudge(root), root, persona);
+    // Pi can compact while it prepares a run, before the run has its record.
+    const runs = {
+      current: undefined as ReturnType<typeof runRecord> | undefined,
+      live: false,
+      early: [] as Parameters<ReturnType<typeof runRecord>["spend"]>[0][],
+    };
+    const measured: Judge = judge
+      ? (input, ctx, signal, image, review) => {
+          review?.();
+          return judge(input, ctx, signal, image);
+        }
+      : modelJudge(root);
+    const approver = judgeSession(measured, root, persona, () => runs.current?.review);
     return {
+      runs,
       approver,
       requests: requestDecider(root, persona, approver),
       phone: undefined as ReturnType<typeof phoneSession> | undefined,
@@ -134,10 +147,39 @@ export default function gate(
   });
   let breaker = turnBreaker();
   // The host emits `agent_start` again when it continues a run by itself, with no new message.
-  pi.on("before_agent_start", (event, ctx) =>
-    session.approver.start(ctx, event.messageType === "custom"),
-  );
+  pi.on("before_agent_start", (event, ctx) => {
+    const { approver, runs } = session;
+    try {
+      approver.start(ctx, event.messageType === "custom");
+    } finally {
+      // A start that failed before its run began never settles and leaves its record behind.
+      runs.live = false;
+      runs.current = runRecord(ctx.sessionManager.getSessionId(), persona, approver.originReader());
+      for (const usage of runs.early.splice(0)) runs.current.spend(usage);
+      runs.current.context(ctx);
+    }
+  });
+  pi.on("session_compact", ({ compactionEntry: { usage }, reason }) => {
+    const { runs } = session;
+    if (!usage) return;
+    if (runs.live) runs.current?.spend(usage);
+    else if (reason !== "manual") runs.early.push(usage);
+  });
+  pi.on("message_end", ({ message }, ctx) => {
+    const run = session.runs.current;
+    if (message.role === "assistant") run?.response(message.usage);
+    else if (message.role === "toolResult" && message.usage) run?.spend(message.usage);
+    run?.context(ctx);
+  });
+  pi.on("agent_settled", (_event, ctx) => {
+    polling.agentSettled();
+    const run = session.runs.current;
+    session.runs.current = undefined;
+    session.runs.live = false;
+    return run?.finish(join(dirname(log), "runs.log"), ctx);
+  });
   pi.on("agent_start", () => {
+    session.runs.live = true;
     approvals.clear();
     session.phone?.clear();
     breaker = turnBreaker();
@@ -212,6 +254,7 @@ export default function gate(
   // later reads the host's event again.
   pi.on("tool_call", async (event, ctx) => {
     const current = session;
+    const run = current.runs.current;
     const turn = breaker;
     const name = event.toolName;
     const id = event.toolCallId;
@@ -263,8 +306,10 @@ export default function gate(
     try {
       audit(name, outcome);
     } catch {
+      run?.call(name, "blocked");
       return { block: true, reason: "Ask the owner to restore the gate audit log." };
     }
+    run?.call(name, outcome.decision);
     if (
       outcome.reviewed &&
       turn === breaker &&
@@ -339,6 +384,7 @@ export default function gate(
   function audit(tool: string, { decision, rule, auditRule, argsHash }: Outcome) {
     const entry = {
       at: new Date().toISOString(),
+      thread: process.env.T3CODE_THREAD_ID,
       tool,
       decision,
       rule: auditRule && auditRule !== rule ? auditRule + ": " + rule : rule,

@@ -1,4 +1,4 @@
-import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionContext, UsageRecord } from "@earendil-works/pi-coding-agent";
 import { readFileSync } from "node:fs";
 import * as v from "valibot";
 import { parse } from "../tools/lib/parse.ts";
@@ -15,14 +15,17 @@ const policy = parse(
 
 export class JudgeImageUnsupported extends Error {}
 
+type Review = () => ((usage: UsageRecord["usage"]) => void) | undefined;
+
 export type Judge = (
   description: string,
   ctx: ExtensionContext,
   signal: AbortSignal,
   image?: JudgeImage,
+  review?: Review,
 ) => Promise<string>;
 export function modelJudge(root?: string): Judge {
-  return async (description, ctx, signal, image) => {
+  return async (description, ctx, signal, image, beginReview) => {
     const name = root && (await workspaceConfig(root)).gate?.model;
     const split = name?.indexOf("/") ?? -1;
     const model = name
@@ -31,6 +34,7 @@ export function modelJudge(root?: string): Judge {
     if (!model) throw new Error("Judge unavailable");
     if (image && !model.input.includes("image"))
       throw new JudgeImageUnsupported("Judge cannot review images");
+    const record = beginReview?.();
     const response = await ctx.modelRegistry.complete(
       model,
       {
@@ -45,6 +49,7 @@ export function modelJudge(root?: string): Judge {
       },
       { signal },
     );
+    record?.(response.usage);
     if (response.stopReason !== "stop") throw new Error("Incomplete verdict");
     const parts = response.content.filter((part) => part.type !== "thinking");
     return parse(
@@ -78,6 +83,7 @@ async function review(
   ctx: ExtensionContext,
   deadline: number,
   image?: JudgeImage,
+  record?: Review,
 ) {
   for (let i = 0; i < attempts; i++) {
     const remaining = deadline - Date.now();
@@ -95,7 +101,7 @@ async function review(
         );
       });
       const text = (
-        await Promise.race([timeout, judge(input, ctx, controller.signal, image)])
+        await Promise.race([timeout, judge(input, ctx, controller.signal, image, record)])
       ).trim();
       const fenced = /^```(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n```$/i.exec(text);
       const answer = parse(verdict, JSON.parse(fenced?.[1] ?? text), "judge verdict");
@@ -116,7 +122,12 @@ async function review(
   }
 }
 
-export function judgeSession(judge: Judge, root?: string, persona?: string) {
+export function judgeSession(
+  judge: Judge,
+  root?: string,
+  persona?: string,
+  reviewCounter?: () => Review | undefined,
+) {
   let due: { wake: string; text: string | null } | undefined;
   let priorLeaf: string | undefined;
   // True for a run with no message to tell who started it: one an extension started, or one
@@ -134,6 +145,12 @@ export function judgeSession(judge: Judge, root?: string, persona?: string) {
       due = undefined;
       priorLeaf = ctx.sessionManager.getBranch().at(-1)?.id;
       anonymous = byExtension;
+    },
+    originReader() {
+      const leaf = priorLeaf;
+      return anonymous
+        ? () => "extension" as const
+        : (ctx: ExtensionContext) => runOrigin(ctx.sessionManager.getBranch(), leaf);
     },
     unattended(ctx: ExtensionContext) {
       if (anonymous) return false;
@@ -183,7 +200,7 @@ export function judgeSession(judge: Judge, root?: string, persona?: string) {
         );
         if (input === undefined) failure += " (input exceeds judge limit)";
         else {
-          const answer = await review(judge, input, ctx, deadline, image);
+          const answer = await review(judge, input, ctx, deadline, image, reviewCounter?.());
           if (answer?.outcome === "allow")
             return ["allow", "Tool judge allowed", undefined, undefined, "allow"];
           if (answer)

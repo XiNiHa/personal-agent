@@ -34,6 +34,7 @@ type Blocked = { block: true; reason: string } | undefined;
 async function personaSession(
   t: TestContext,
   phone?: (...args: Parameters<typeof phoneSession>) => object,
+  useModelJudge = false,
 ) {
   const root = await mkdtemp(join(tmpdir(), "gate-dispatch-"));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -77,11 +78,13 @@ async function personaSession(
         handlers.set(event, handler);
       },
     } as unknown as ExtensionAPI,
-    async (input) => {
-      const call = JSON.parse(input).call;
-      judged.push(call);
-      return state.verdict(call.tool);
-    },
+    useModelJudge
+      ? undefined
+      : async (input) => {
+          const call = JSON.parse(input).call;
+          judged.push(call);
+          return state.verdict(call.tool);
+        },
     () => "version",
     phone &&
       ((...args) =>
@@ -102,6 +105,7 @@ async function personaSession(
       },
       getSessionId: () => "session",
     },
+    getContextUsage: () => undefined,
     hasUI: true,
     ui: {
       confirm: async (title: string, body: string) => {
@@ -127,7 +131,7 @@ async function personaSession(
     for (let i = 0; i < 3; i++) assert.match((await call("mcp__held", {}))!.reason, /not present/);
     ctx.hasUI = true;
   };
-  return { call, invoke, emit, entries, stopTurn, ctx, cards, tools, judged, state };
+  return { root, call, invoke, emit, entries, stopTurn, ctx, cards, tools, judged, state };
 }
 
 // A phone whose device rules grant `handset` and ask the owner about `own`.
@@ -1417,4 +1421,151 @@ test("a browser action reaches the judge by ref or by selector, and a malformed 
   }
   assert.equal(cards.length, 2);
   assert.equal(judged.length, reviewed);
+});
+
+test("a compaction while a run is prepared is charged to that run, and an idle one to none", async (t) => {
+  const { root, emit } = await personaSession(t);
+  const usage = { input: 5, output: 3, cacheRead: 2, cacheWrite: 1, cost: { total: 0.5 } };
+  const compact = (reason: string) =>
+    emit("session_compact", { compactionEntry: { usage }, reason });
+  await compact("manual");
+  await compact("threshold");
+  await emit("before_agent_start");
+  await emit("agent_start");
+  await compact("manual");
+  await emit("agent_settled");
+  await emit("before_agent_start");
+  await compact("overflow");
+  await emit("before_agent_start");
+  await emit("agent_settled");
+  await compact("manual");
+  await emit("before_agent_start");
+  await emit("agent_settled");
+  const costs = readFileSync(join(root, ".state/runs.log"), "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line).cost);
+  assert.deepEqual(costs, [1, 0.5, 0]);
+});
+
+test("a settled run sums every model charge, gate decisions and judge attempts", async (t) => {
+  const { root, ctx, emit, call } = await personaSession(t, undefined, true);
+  process.env.T3CODE_THREAD_ID = "thread";
+  const branch = [userEntry(0, "Earlier")];
+  Object.assign(ctx.sessionManager, { getBranch: () => branch });
+  let tokens = 10,
+    now = 1000,
+    attempts = 0;
+  t.mock.method(Date, "now", () => now);
+  const usage = { input: 13, output: 7, cacheRead: 11, cacheWrite: 2, cost: { total: 0.125 } };
+  Object.assign(ctx, {
+    getContextUsage: () => ({ tokens }),
+    model: {},
+    modelRegistry: {
+      complete() {
+        attempts++;
+        return {
+          stopReason: "stop",
+          content: [{ type: "text", text: attempts === 1 ? "bad" : deny }],
+          usage,
+        };
+      },
+    },
+  });
+  await emit("before_agent_start");
+  await emit("agent_start");
+  branch.push(userEntry(1, "Start"));
+  await emit("message_end", { message: { role: "user" } });
+  tokens = 80;
+  await emit("message_end", { message: { role: "assistant", usage, stopReason: "toolUse" } });
+  assert.equal(await call("read", {}), undefined);
+  assert.equal(await call("mcp__held", {}), undefined);
+  ctx.hasUI = false;
+  assert.ok((await call("mcp__held", {}))?.block);
+  tokens = 40;
+  await emit("message_end", { message: { role: "assistant", usage, stopReason: "error" } });
+  await emit("session_compact", { compactionEntry: { usage }, reason: "threshold" });
+  await emit("session_compact", { compactionEntry: {}, reason: "threshold" });
+  await emit("message_end", { message: { role: "toolResult", usage } });
+  await emit("message_end", { message: { role: "toolResult" } });
+  now += 1600;
+  await emit("agent_settled");
+  const path = join(root, ".state/runs.log");
+  const entry = JSON.parse(readFileSync(path, "utf8"));
+  assert.equal(new Date(entry.at).toISOString(), entry.at);
+  assert.deepEqual(entry, {
+    at: entry.at,
+    thread: "thread",
+    session: "session",
+    persona: "worker",
+    origin: "owner",
+    seconds: 2,
+    turns: 2,
+    input: 52,
+    output: 28,
+    cacheRead: 44,
+    cacheWrite: 8,
+    cost: 0.5,
+    context: 80,
+    calls: { allowed: 1, approved: 1, blocked: 1 },
+    tools: { read: 1, mcp__held: 1 },
+    judge: { reviews: 3, input: 39, output: 21, cacheRead: 33, cacheWrite: 6, cost: 0.375 },
+  });
+});
+
+test("gate audit lines include the thread only when it is set", async (t) => {
+  const { call, entries } = await personaSession(t);
+  process.env.T3CODE_THREAD_ID = "thread";
+  await call("read", {});
+  delete process.env.T3CODE_THREAD_ID;
+  await call("read", {});
+  const [first, second] = entries();
+  assert.equal(first && "thread" in first && first.thread, "thread");
+  assert.ok(second && !("thread" in second));
+});
+
+test("an immediately settled run starts with fresh counters", async (t) => {
+  const { root, call, emit } = await personaSession(t);
+  delete process.env.T3CODE_THREAD_ID;
+  await emit("before_agent_start");
+  await call("mcp__held", {});
+  await emit("agent_settled");
+  await emit("before_agent_start", { messageType: "custom" });
+  await emit("agent_settled");
+  await emit("agent_settled");
+  const lines = readFileSync(join(root, ".state/runs.log"), "utf8").trim().split("\n");
+  assert.equal(lines.length, 2);
+  const [first, second] = lines.map((line) => JSON.parse(line));
+  assert.deepEqual(first.judge, {
+    reviews: 1,
+    input: 0,
+    output: 0,
+    cacheRead: 0,
+    cacheWrite: 0,
+    cost: 0,
+  });
+  assert.deepEqual(second, {
+    at: second.at,
+    seconds: second.seconds,
+    session: "session",
+    persona: "worker",
+    origin: "extension",
+    turns: 0,
+    input: 0,
+    output: 0,
+    cacheRead: 0,
+    cacheWrite: 0,
+    cost: 0,
+    calls: { allowed: 0, approved: 0, blocked: 0 },
+    tools: {},
+    judge: { reviews: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 },
+  });
+});
+
+test("a runs.log write failure leaves the gate usable", async (t) => {
+  const { root, call, emit } = await personaSession(t);
+  await mkdir(join(root, ".state/runs.log"));
+  await emit("before_agent_start");
+  await emit("agent_settled");
+  assert.equal(await call("read", {}), undefined);
 });
