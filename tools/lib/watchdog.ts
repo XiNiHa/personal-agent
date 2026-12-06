@@ -32,12 +32,14 @@ const titles = {
   en: {
     waiting: "Waiting for you: ",
     failed: "Run failed: ",
+    delayed: "Held up: ",
     item: "Could not finish: ",
     problem: "Scheduler problem",
   },
   ko: {
     waiting: "확인이 필요해요: ",
     failed: "실행이 실패했어요: ",
+    delayed: "밀리고 있어요: ",
     item: "끝내지 못했어요: ",
     problem: "일정 실행에 문제가 있어요",
   },
@@ -46,7 +48,14 @@ export function messages(language: unknown) {
   return language === "ko" ? titles.ko : titles.en;
 }
 
-const Listed = v.array(v.looseObject({ status: v.string(), settled: v.optional(v.boolean()) }));
+const Listed = v.array(
+  v.looseObject({
+    threadId: v.string(),
+    status: v.string(),
+    link: v.optional(v.string()),
+    settled: v.optional(v.boolean()),
+  }),
+);
 const Stuck = v.object({
   threadId: v.string(),
   title: v.string(),
@@ -56,6 +65,15 @@ const Stuck = v.object({
 });
 const Shown = v.object({ thread: v.object({ pendingRequestCount: v.number() }) });
 export type StuckThread = v.InferOutput<typeof Stuck>;
+
+const busyStatuses = new Set(["preparing", "queued", "starting", "running", "waiting"]);
+
+export function wakeThread(output: string, id: string) {
+  const thread = parse(Listed, JSON.parse(output), "thread list").find(
+    (row) => row.threadId === id,
+  );
+  return thread && { busy: busyStatuses.has(thread.status), link: thread.link };
+}
 
 export function stuckThreads(output: string): StuckThread[] {
   return parse(Listed, JSON.parse(output), "thread list")

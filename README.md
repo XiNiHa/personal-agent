@@ -43,10 +43,10 @@ Each assistant is a directory in the workspace and a project in T3 Code. Its ses
    harness/install/tick.sh
    ```
 
-   Then give each persona a thread that the scheduler can wake. In a new thread of the persona's project, ask the assistant to create a scheduled task with a webhook trigger, bound to that thread, with a fresh session for each run and a prompt such as "The scheduler woke you. Handle what is due." Put the URL it returns in `~/.config/personal-agent/hooks.json`, readable only by you:
+   Then give each persona a thread that the scheduler can wake. In a new thread of the persona's project, ask the assistant to create a scheduled task with a webhook trigger, bound to that thread, with a fresh session for each run and a prompt such as "The scheduler woke you. Handle what is due." The thread ID lets the scheduler hold a wake while that thread is still working. Put the URL and thread ID the assistant reports in `~/.config/personal-agent/hooks.json`, readable only by you:
 
    ```json
-   { "work": "https://…", "life": "https://…" }
+   { "work": { "url": "https://…", "thread": "<thread id>" } }
    ```
 
 Everything else is off until you set it up:

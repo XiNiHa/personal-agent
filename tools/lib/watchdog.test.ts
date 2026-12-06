@@ -1,6 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { awaitsOwner, messages, observe, stuckThreads, threadCondition } from "./watchdog.ts";
+import {
+  awaitsOwner,
+  messages,
+  observe,
+  stuckThreads,
+  threadCondition,
+  wakeThread,
+} from "./watchdog.ts";
 import type { Condition } from "./watchdog.ts";
 
 test("observations debounce, retry until delivery, and reset after clearing", () => {
@@ -59,4 +66,20 @@ test("a waiting thread needs the owner only while it has a pending request", () 
   assert.equal(awaitsOwner(shown(1)), true);
   assert.equal(awaitsOwner(shown(0)), false);
   assert.throws(() => awaitsOwner(shown(undefined)), /pendingRequestCount/);
+});
+
+test("only active statuses hold the named wake thread", () => {
+  for (const [busy, statuses] of [
+    [true, ["preparing", "queued", "starting", "running", "waiting"]],
+    [false, ["idle", "completed", "interrupted", "failed", "cancelled", "rolled_back", "future"]],
+  ] as const) {
+    for (const status of statuses) {
+      const output = JSON.stringify([
+        { threadId: "other", status: "running" },
+        { threadId: "target", status },
+      ]);
+      assert.equal(wakeThread(output, "target")?.busy, busy, status);
+      assert.equal(wakeThread(output, "absent"), undefined);
+    }
+  }
 });

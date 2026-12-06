@@ -14,6 +14,7 @@ import {
   observe,
   stuckThreads,
   threadCondition,
+  wakeThread,
 } from "./lib/watchdog.ts";
 import type { Condition } from "./lib/watchdog.ts";
 import {
@@ -26,6 +27,11 @@ import {
   writeState,
   writeStateFile,
 } from "./lib/workspace.ts";
+
+const Hooks = v.record(
+  v.string(),
+  v.union([v.string(), v.strictObject({ url: v.string(), thread: v.string() })]),
+);
 
 function message(error: unknown) {
   return error instanceof Error ? error.message : String(error);
@@ -103,11 +109,11 @@ async function collect(root: string, dry: boolean | undefined, override?: number
   }
   const configDir = process.env.XDG_CONFIG_HOME || join(homedir(), ".config");
   const due = scheduled.filter((item) => item.status === "due");
-  let hooks: Record<string, string> | undefined = {};
+  let hooks: v.InferOutput<typeof Hooks> | undefined = {};
   if (due.length) {
     try {
       hooks = parse(
-        v.record(v.string(), v.string()),
+        Hooks,
         JSON.parse((await optionalFile(join(configDir, "personal-agent", "hooks.json"))) || "{}"),
         "hooks.json",
       );
@@ -120,17 +126,51 @@ async function collect(root: string, dry: boolean | undefined, override?: number
       hooks = undefined;
     }
   }
+  const threads = new Map<string, ReturnType<typeof wakeThread>>();
+  for (const scope of [...schedule.personas.map((p) => p.name), "shared"]) {
+    const directory = scope === "shared" ? root : join(root, "personas", scope);
+    try {
+      const listed = await t3("thread", "list", "--project", directory, "--json");
+      const hook = hooks && Object.hasOwn(hooks, scope) ? hooks[scope] : undefined;
+      if (typeof hook === "object") threads.set(scope, wakeThread(listed, hook.thread));
+      for (const thread of stuckThreads(listed)) {
+        if (thread.status === "waiting") {
+          const shown = await t3("thread", "show", thread.threadId, "--messages", "1", "--json");
+          if (!awaitsOwner(shown)) continue;
+        }
+        conditions.push(threadCondition(thread, scope, language));
+      }
+    } catch (error) {
+      problem("cli", `Cannot check threads for ${scope}: ${message(error)}`);
+    }
+  }
   for (const { name: persona } of schedule.personas) {
     const items = due.filter((item) => item.persona === persona);
     if (!items.length) continue;
     if (dry) console.log(JSON.stringify({ persona, items }));
     if (!hooks) continue;
-    const url = Object.hasOwn(hooks, persona) ? hooks[persona] : undefined;
+    const hook = Object.hasOwn(hooks, persona) ? hooks[persona] : undefined;
+    const url = typeof hook === "string" ? hook : hook?.url;
     if (!url) {
       const error = `Missing wake URL for ${persona}`;
       if (!dry) console.error(error);
       problem("missing-hook", error);
       continue;
+    }
+    if (threads.has(persona)) {
+      const thread = threads.get(persona);
+      if (!thread) problem("hooks", `The wake thread for ${persona} is not in its project`);
+      if (thread?.busy) {
+        for (const item of items)
+          conditions.push({
+            key: JSON.stringify(["delayed", persona, item.id, item.occurrence]),
+            scope: persona,
+            threshold: 6,
+            title: messages(language).delayed + (item.text || item.id),
+            link: thread.link,
+          });
+        continue;
+      }
     }
     if (dry) continue;
     try {
@@ -154,21 +194,6 @@ async function collect(root: string, dry: boolean | undefined, override?: number
     }
     state = recordAttempts(state, items, override ?? Date.now());
     await writeState(root, state);
-  }
-  for (const scope of [...schedule.personas.map((p) => p.name), "shared"]) {
-    const directory = scope === "shared" ? root : join(root, "personas", scope);
-    try {
-      const listed = await t3("thread", "list", "--project", directory, "--json");
-      for (const thread of stuckThreads(listed)) {
-        if (thread.status === "waiting") {
-          const shown = await t3("thread", "show", thread.threadId, "--messages", "1", "--json");
-          if (!awaitsOwner(shown)) continue;
-        }
-        conditions.push(threadCondition(thread, scope, language));
-      }
-    } catch (error) {
-      problem("cli", `Cannot check threads for ${scope}: ${message(error)}`);
-    }
   }
   return finish();
 }
