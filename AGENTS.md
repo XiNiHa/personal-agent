@@ -22,7 +22,7 @@ Pi and its extensions run in the outer sandbox with the host connection, agent c
 
 The gate audits every tool call. Each tool family settles its own calls through its decider, and `pi/gate/families.ts` lists them. A call that no rule settles goes to a judge model, which assesses it against workspace rules and the conversation and can allow it, send it to the owner or block it. Host tools outside the allowlist act outside the sandbox and always go to the owner.
 
-What a persona reaches outside the nested sandbox, such as a phone, a calendar, another assistant or the vault, it reaches through a tool that runs in the outer sandbox and offers a fixed set of actions. The credentials such a tool uses stay hidden from the nested sandbox. What a persona may touch is listed in `agent.yaml` and the owner's rule files, which no session can write, and anything else goes to the owner. Only what the owner typed is the owner's word: what the scheduler or another assistant sent is confirmed through a trusted tool.
+What a persona reaches outside the nested sandbox, such as a phone, a calendar, another assistant or the vault, it reaches through a tool that runs in the outer sandbox and offers a fixed set of actions. The credentials such a tool uses stay hidden from the nested sandbox. What a persona may touch is listed in `agent.yaml` and the owner's rule files, which no session can write, and anything else goes to the owner. Only what the owner typed is the owner's word: the gate confirms what the scheduler or another assistant sent and tells the assistant when the run starts.
 
 Pi loads skills only from the directories the launcher names, and the ones the owner installed are read-only to every session.
 

@@ -430,7 +430,7 @@ test("tool routing, session context, browser snapshots and private audit", async
     return handlers.get("tool_call")!({ toolName, input }, ctx);
   };
   await handlers.get("before_agent_start")!(
-    {},
+    { prompt: "", images: [], messageType: "user", systemPromptOptions: { sections: {} } },
     {
       ...ctx,
       getContextUsage: () => undefined,

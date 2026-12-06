@@ -3,7 +3,13 @@ import { readFileSync } from "node:fs";
 import * as v from "valibot";
 import { parse } from "../tools/lib/parse.ts";
 import { workspaceConfig } from "../tools/lib/workspace.ts";
-import { hostMessage, judgeInput, runOrigin, wakeId, type JudgeImage } from "./judge-input.ts";
+import {
+  hostStarted as branchHostStarted,
+  judgeInput,
+  runOrigin,
+  wakeId,
+  type JudgeImage,
+} from "./judge-input.ts";
 import { unattendedRequest } from "./requests.ts";
 
 // See NOTICE for the policy's attribution.
@@ -136,9 +142,8 @@ export function judgeSession(
   let anonymous = false;
   const wakeOf = (ctx: ExtensionContext) =>
     anonymous ? undefined : wakeId(ctx.sessionManager.getBranch(), priorLeaf);
-  const hostMessageOf = (ctx: ExtensionContext) =>
-    anonymous ? undefined : hostMessage(ctx.sessionManager.getBranch(), priorLeaf);
-  const hostStarted = (ctx: ExtensionContext) => anonymous || hostMessageOf(ctx) !== undefined;
+  const hostStarted = (ctx: ExtensionContext) =>
+    anonymous || branchHostStarted(ctx.sessionManager.getBranch(), priorLeaf);
   return {
     start(ctx: ExtensionContext, byExtension = false) {
       anonymous = true;
@@ -159,16 +164,10 @@ export function judgeSession(
     },
     scheduled: (ctx: ExtensionContext) => wakeOf(ctx) !== undefined,
     hostStarted,
-    hostMessage(ctx: ExtensionContext) {
-      const message = hostMessageOf(ctx);
-      return message && { ...message, entry: ctx.sessionManager.getSessionId() + ":" + message.id };
-    },
     skillsRestricted(ctx: ExtensionContext) {
       if (anonymous) return true;
       const branch = ctx.sessionManager.getBranch();
-      return (
-        wakeId(branch, priorLeaf) !== undefined || hostMessage(branch, priorLeaf) !== undefined
-      );
+      return wakeId(branch, priorLeaf) !== undefined || branchHostStarted(branch, priorLeaf);
     },
     beginDue(ctx: ExtensionContext) {
       const wake = wakeOf(ctx);

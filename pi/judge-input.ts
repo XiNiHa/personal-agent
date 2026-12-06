@@ -38,7 +38,7 @@ function userText(content: string | { type: string; text?: string }[]) {
         .join("");
 }
 
-function startingMessage(branch: Branch, priorLeaf?: string) {
+export function startingMessage(branch: Branch, priorLeaf?: string) {
   const start = priorLeaf === undefined ? 0 : branch.findIndex((e) => e.id === priorLeaf) + 1;
   if (priorLeaf !== undefined && start === 0) return;
   for (let index = start; index < branch.length; index++) {
@@ -55,30 +55,29 @@ const localSender =
 
 // The host's report on a delegated task has no line in front and can carry the child's answer.
 const taskReport = /^Delegated tasks? /;
-const fromHost = (text: string) =>
-  text.trimStart().startsWith("[T3 Code: ") || taskReport.test(text.trimStart());
-
-// Every line of the host's except the scheduler's marks a message that came through its tools.
-// Only the two lines a thread started on this machine gets can carry an assistant's request.
-export function hostMessage(branch: Branch, priorLeaf?: string) {
-  const first = startingMessage(branch, priorLeaf);
-  if (!first) return;
-  const text = userText(first.content);
-  if (!fromHost(text) || scheduledLine.test(text)) return;
+export function messageSource(text: string) {
+  if (scheduledLine.test(text)) return { kind: "scheduler" } as const;
+  const trimmed = text.trimStart();
+  if (taskReport.test(trimmed)) return { kind: "report" } as const;
+  if (!trimmed.startsWith("[T3 Code: ")) return { kind: "owner" } as const;
   const local = localSender.exec(text);
-  const textOnly =
-    typeof first.content === "string" || first.content.every((part) => part.type === "text");
   return {
-    id: first.id,
-    sender: local?.[1] || undefined,
-    body: local && textOnly ? text.slice(local[0].length) : undefined,
-    opensThread: startingMessage(branch)?.id === first.id,
+    kind: "host" as const,
+    sender: local?.[1],
+    body: local ? text.slice(local[0].length) : undefined,
   };
+}
+
+export function hostStarted(branch: Branch, priorLeaf?: string) {
+  const first = startingMessage(branch, priorLeaf);
+  if (!first) return false;
+  const { kind } = messageSource(userText(first.content));
+  return kind === "host" || kind === "report";
 }
 
 export function wakeId(branch: Branch, priorLeaf?: string) {
   const first = startingMessage(branch, priorLeaf);
-  if (first && scheduledLine.test(userText(first.content))) return first.id;
+  if (first && messageSource(userText(first.content)).kind === "scheduler") return first.id;
 }
 
 export function runOrigin(branch: Branch, priorLeaf?: string) {
@@ -87,9 +86,8 @@ export function runOrigin(branch: Branch, priorLeaf?: string) {
   for (let i = first.index; i >= 0; i--) {
     const entry = branch[i]!;
     if (entry.type !== "message" || entry.message.role !== "user") continue;
-    const text = userText(entry.message.content);
-    if (scheduledLine.test(text)) return "scheduler";
-    if (!fromHost(text)) return "owner";
+    const { kind } = messageSource(userText(entry.message.content));
+    if (kind === "scheduler" || kind === "owner") return kind;
   }
   return "host";
 }
@@ -102,7 +100,7 @@ export function transcript(branch: Branch): Entry[] {
     let author: Entry["author"], text: string;
     if (m.role === "user") {
       text = userText(m.content);
-      author = fromHost(text) ? "host" : "owner";
+      author = messageSource(text).kind === "owner" ? "owner" : "host";
     } else if (m.role === "assistant") {
       author = "assistant";
       text =
