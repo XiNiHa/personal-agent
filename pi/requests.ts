@@ -1,4 +1,3 @@
-import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { createHash, randomUUID } from "node:crypto";
 import {
   closeSync,
@@ -19,7 +18,7 @@ import { parse } from "../tools/lib/parse.ts";
 import { otherProjects, PersonaName, workspaceConfig } from "../tools/lib/workspace.ts";
 import { attributed, decide, unattributed } from "./gate/allowlist.ts";
 import { record, type Decider } from "./gate/decider.ts";
-import type { Rule } from "./judge.ts";
+import type { judgeSession, Rule } from "./judge.ts";
 
 const message = v.pipe(v.string(), v.minLength(1), v.maxLength(4000));
 const launch = v.strictObject({
@@ -38,6 +37,7 @@ const waited: Rule = [
 ];
 // Every persona's shell can read the records, so one holds a digest of the message, not its text.
 const request = v.object({
+  unattended: v.optional(v.boolean()),
   from: PersonaName,
   to: PersonaName,
   digest: v.pipe(v.string(), v.regex(/^[a-f0-9]{64}$/)),
@@ -87,6 +87,17 @@ function publish(path: string, text: string) {
     if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
   } finally {
     rmSync(temp, { force: true });
+  }
+}
+
+export function unattendedRequest(root?: string, persona?: string) {
+  const threadId = process.env.T3CODE_THREAD_ID;
+  if (!root || !persona || !threadId) return false;
+  try {
+    const item = read(join(root, ".state/requests", sha256(threadId)));
+    return item.threadId === threadId && item.to === persona && item.unattended === true;
+  } catch {
+    return false;
   }
 }
 
@@ -160,9 +171,12 @@ const claimed = [
 export function requestDecider(
   root: string | undefined,
   persona: string | undefined,
-  hostStarted: (ctx: ExtensionContext) => boolean,
+  judge: Pick<ReturnType<typeof judgeSession>, "hostStarted" | "unattended">,
 ): Decider {
-  const sent = new Map<string, { to: string; text: string; project?: string }>();
+  const sent = new Map<
+    string,
+    { to: string; text: string; project?: string; unattended: boolean }
+  >();
   const threads = new Set<string>();
   return {
     family: "requests",
@@ -173,13 +187,14 @@ export function requestDecider(
         case "delegate_task":
         case "create_threads":
         case "t3_thread_launch": {
-          if (hostStarted(ctx))
+          if (judge.hostStarted(ctx))
             return {
               rule: [
                 "block",
                 "A conversation that was started through the host's tools cannot start threads or delegate.",
               ],
             };
+          const unattended = judge.unattended(ctx);
           if (hostTool === "delegate_task") {
             const task = args.task;
             if (!persona || typeof task !== "string") break;
@@ -189,7 +204,7 @@ export function requestDecider(
             return {
               rule,
               allowed(id) {
-                sent.set(id, { to: persona, text: task });
+                sent.set(id, { to: persona, text: task, unattended });
               },
             };
           }
@@ -206,7 +221,12 @@ export function requestDecider(
           return {
             rule: ["allow", "Request to another assistant"],
             allowed(id) {
-              sent.set(id, { to, text: args.message, project: args.projectId });
+              sent.set(id, {
+                to,
+                text: args.message,
+                project: args.projectId,
+                unattended,
+              });
             },
           };
         }
@@ -264,6 +284,7 @@ export function requestDecider(
         publish(
           join(dir, sha256(threadId)),
           JSON.stringify({
+            unattended: item.unattended || undefined,
             from: persona,
             to: item.to,
             threadId,

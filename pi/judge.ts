@@ -3,7 +3,8 @@ import { readFileSync } from "node:fs";
 import * as v from "valibot";
 import { parse } from "../tools/lib/parse.ts";
 import { workspaceConfig } from "../tools/lib/workspace.ts";
-import { hostMessage, judgeInput, wakeId, type JudgeImage } from "./judge-input.ts";
+import { hostMessage, judgeInput, runOrigin, wakeId, type JudgeImage } from "./judge-input.ts";
+import { unattendedRequest } from "./requests.ts";
 
 // See NOTICE for the policy's attribution.
 const policy = parse(
@@ -133,6 +134,11 @@ export function judgeSession(judge: Judge, root?: string, persona?: string) {
       due = undefined;
       priorLeaf = ctx.sessionManager.getBranch().at(-1)?.id;
       anonymous = byExtension;
+    },
+    unattended(ctx: ExtensionContext) {
+      if (anonymous) return false;
+      const origin = runOrigin(ctx.sessionManager.getBranch(), priorLeaf);
+      return origin === "scheduler" || (origin === "host" && unattendedRequest(root, persona));
     },
     scheduled: (ctx: ExtensionContext) => wakeOf(ctx) !== undefined,
     hostStarted,

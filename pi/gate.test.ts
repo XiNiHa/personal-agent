@@ -140,6 +140,7 @@ test("headless calls, declined cards, UI errors and audit failures block executi
   const input = { private: "sample-private-argument".repeat(150) };
   const event = { toolName: "unknown", input };
   const ctx = {
+    sessionManager: { getBranch: () => [] },
     hasUI: true,
     ui: {
       confirm: async (_title: string, summary: string) => {
@@ -165,7 +166,7 @@ test("headless calls, declined cards, UI errors and audit failures block executi
       },
     },
   ])
-    assert.equal((await call(event, context))?.block, true);
+    assert.equal((await call(event, { ...ctx, ...context }))?.block, true);
   const log = await readFile(join(root, ".state/gate.log"), "utf8");
   assert.ok(!log.includes("sample-private"));
   assert.equal(log.trim().split("\n").length, 5);
@@ -204,6 +205,7 @@ test("a changed or unreadable harness blocks every tool through the settlement g
     let shutdowns = 0;
     let confirmations = 0;
     const ctx = {
+      sessionManager: { getBranch: () => [] },
       isIdle: () => true,
       hasPendingMessages: () => false,
       shutdown() {
@@ -414,6 +416,10 @@ test("tool routing, session context, browser snapshots and private audit", async
     calls++;
     return handlers.get("tool_call")!({ toolName, input }, ctx);
   };
+  await handlers.get("before_agent_start")!(
+    {},
+    { ...ctx, sessionManager: { getBranch: () => messages.slice(0, 1) } },
+  );
   ctx.hasUI = true;
   assert.equal(await invoke("read"), undefined);
   assert.equal(await invoke("sql", { statement: "SELECT 42" }), undefined);
@@ -542,7 +548,7 @@ test("tool routing, session context, browser snapshots and private audit", async
     for (const input of foreign)
       assert.match(
         JSON.stringify(await call("preview_open", input)),
-        /scheduled run opens tabs only with this assistant's own browser profile. Pass profileId \\"agent-first\\"/,
+        /owner is not present, so tabs open only with this assistant's own browser profile. Pass profileId \\"agent-first\\"/,
       );
     assert.equal(cards.length, 0);
     const [wake] = messages.splice(0, 1);
@@ -675,7 +681,7 @@ test("tool routing, session context, browser snapshots and private audit", async
     await dueTool!.execute("id", {}, undefined, undefined, ctx as unknown as ExtensionToolContext);
     await evaluate();
     assert.equal(JSON.parse(descriptions.at(-1)!).due, null);
-    messages.unshift(scheduled);
+
     const count = descriptions.length;
     messages.push(...Array.from({ length: 3 }, () => user("\u0001".repeat(8000))));
     approve = false;
@@ -700,7 +706,7 @@ test("tool routing, session context, browser snapshots and private audit", async
       ["preview_act", { action: "upload", paths: ["/example"] }],
       ["preview_status", { tabId: 15 }],
       ["preview_act", { action: ["hover"] }],
-      ["preview_evaluate", { expression: "1".repeat(513) }],
+      ["preview_evaluate", { expression: "1".repeat(2001) }],
       ["preview_evaluate", { expression: "1", extra: true }],
       ["preview_evaluate", { expression: 123 }],
       ["preview_recording_start", {}],
@@ -715,6 +721,7 @@ test("tool routing, session context, browser snapshots and private audit", async
       assert.ok((await call("preview_navigate", { url }))?.block);
       assert.match(cards.at(-1)!, /failed review/);
     }
+    messages.unshift(scheduled);
   }
   const log = await readFile(join(root, ".state/gate.log"), "utf8");
   assert.match(log, /Tool judge allowed/);

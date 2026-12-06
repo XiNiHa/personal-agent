@@ -41,9 +41,11 @@ function userText(content: string | { type: string; text?: string }[]) {
 function startingMessage(branch: Branch, priorLeaf?: string) {
   const start = priorLeaf === undefined ? 0 : branch.findIndex((e) => e.id === priorLeaf) + 1;
   if (priorLeaf !== undefined && start === 0) return;
-  const first = branch.slice(start).find((e) => e.type === "message" && e.message.role === "user");
-  if (first?.type === "message" && first.message.role === "user")
-    return { id: first.id, content: first.message.content };
+  for (let index = start; index < branch.length; index++) {
+    const entry = branch[index]!;
+    if (entry.type === "message" && entry.message.role === "user")
+      return { index, id: entry.id, content: entry.message.content };
+  }
 }
 
 const scheduledLine =
@@ -77,6 +79,19 @@ export function hostMessage(branch: Branch, priorLeaf?: string) {
 export function wakeId(branch: Branch, priorLeaf?: string) {
   const first = startingMessage(branch, priorLeaf);
   if (first && scheduledLine.test(userText(first.content))) return first.id;
+}
+
+export function runOrigin(branch: Branch, priorLeaf?: string) {
+  const first = startingMessage(branch, priorLeaf);
+  if (!first) return;
+  for (let i = first.index; i >= 0; i--) {
+    const entry = branch[i]!;
+    if (entry.type !== "message" || entry.message.role !== "user") continue;
+    const text = userText(entry.message.content);
+    if (scheduledLine.test(text)) return "scheduler";
+    if (!fromHost(text)) return "owner";
+  }
+  return "host";
 }
 
 export function transcript(branch: Branch): Entry[] {

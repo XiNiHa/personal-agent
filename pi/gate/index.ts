@@ -100,7 +100,7 @@ export default function gate(
     const approver = judgeSession(judge ?? modelJudge(root), root, persona);
     return {
       approver,
-      requests: requestDecider(root, persona, approver.hostStarted),
+      requests: requestDecider(root, persona, approver),
       phone: undefined as ReturnType<typeof phoneSession> | undefined,
       browser: browserSession(approver, profile),
     };
@@ -241,7 +241,7 @@ export default function gate(
           outcome.decision = "allowed";
           break;
         case "ask": {
-          if (!ctx.hasUI) {
+          if (!ctx.hasUI || current.approver.unattended(ctx)) {
             outcome.rule = "This call needs the owner's approval, and the owner is not present.";
             break;
           }

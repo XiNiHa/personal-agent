@@ -63,18 +63,18 @@ const viewing = schemas({
   t3_preview_close: { tabId: str },
 });
 const actionFields = { ...timed, action: str };
+const aimed = { ...actionFields, locator: optionalString, selector: optionalString };
 const actions = schemas({
   hover: { ...actionFields, ...locate },
   scroll: { ...actionFields, ...locate, deltaX: num, deltaY: num },
   click: {
-    ...actionFields,
-    locator: str,
+    ...aimed,
     button: optionalString,
     clickCount: num,
     modifiers: v.optional(v.array(str)),
   },
-  type: { ...actionFields, locator: str, text: str, clear: v.optional(v.boolean()) },
-  select: { ...actionFields, locator: str, values: v.array(str) },
+  type: { ...aimed, text: str, clear: v.optional(v.boolean()) },
+  select: { ...aimed, values: v.array(str) },
   drag: { ...actionFields, source: str, target: str },
   press: { ...actionFields, key: str, modifiers: v.optional(v.array(str)) },
 });
@@ -95,9 +95,10 @@ const navigationArgs = v.strictObject({
   port: num,
   target: v.optional(destination),
 });
+const scriptLimit = 2000;
 const scriptArgs = v.strictObject({
   ...tab,
-  expression: v.pipe(str, v.nonEmpty(), v.maxLength(512)),
+  expression: v.pipe(str, v.nonEmpty()),
   awaitPromise: v.optional(v.boolean()),
 });
 const dialogArgs = v.strictObject({ ...tab, accept: v.boolean(), promptText: optionalString });
@@ -195,10 +196,10 @@ export function browserSession(judge: ReturnType<typeof judgeSession>, profile?:
             "block",
             `Give this assistant's browser profile by its name. Pass profileId "${profile}".`,
           ];
-        if (profile && judge.scheduled(ctx))
+        if (profile && judge.unattended(ctx))
           return [
             "block",
-            `A scheduled run opens tabs only with this assistant's own browser profile. Pass profileId "${profile}".`,
+            `The owner is not present, so tabs open only with this assistant's own browser profile. Pass profileId "${profile}".`,
           ];
         return [
           "ask",
@@ -208,6 +209,20 @@ export function browserSession(judge: ReturnType<typeof judgeSession>, profile?:
           JSON.stringify({ tool, arguments: args }, null, 2),
         ];
       }
+      const action = tool === "preview_act" && typeof args.action === "string" ? args.action : "";
+      const schema = actions.get(action);
+      const validAction =
+        schema &&
+        v.is(schema, args) &&
+        (!["click", "type", "select"].includes(action) || "locator" in args !== "selector" in args);
+      if (tool === "preview_act" && !validAction)
+        return [
+          "block",
+          "Use hover, scroll, click, type, select, drag or press, and give the element by its ref from a snapshot or by a selector.",
+        ];
+      const validScript = tool === "preview_evaluate" && v.is(scriptArgs, args);
+      if (validScript && args.expression.length > scriptLimit)
+        return ["block", `Keep the expression within ${scriptLimit} characters.`];
       if (named !== undefined && !owns(named) && tool !== "preview_open")
         return [
           "ask",
@@ -219,9 +234,6 @@ export function browserSession(judge: ReturnType<typeof judgeSession>, profile?:
         (tool === "preview_open" && ("url" in args || "target" in args || "port" in args));
       const view = viewing.get(tool);
       if (!navigation && view && v.is(view, args)) return ["allow", "Browser viewing"];
-      const action = tool === "preview_act" && typeof args.action === "string" ? args.action : "";
-      const schema = actions.get(action);
-      const validAction = schema && v.is(schema, args);
       if (validAction && (action === "hover" || action === "scroll"))
         return ["allow", "Browser movement"];
       const current = pages.get(typeof args.tabId === "string" ? args.tabId : "");
@@ -229,14 +241,14 @@ export function browserSession(judge: ReturnType<typeof judgeSession>, profile?:
       let missing = false;
       if (tool === "preview_act") {
         for (const field of ["locator", "source", "target"]) {
-          if (!(field in args)) continue;
-          const line = element(current?.accessibilityTree, args[field]);
-          fields[field] = line ?? { unresolved: args[field] };
+          const value = args[field];
+          if (typeof value !== "string" || !value.startsWith("aria-ref=")) continue;
+          const line = element(current?.accessibilityTree, value);
+          fields[field] = line ? { snapshotLine: line } : { unresolved: value };
           if (!line) missing = true;
         }
       }
       const call = { tool, pageUrl: current?.url, arguments: fields };
-      // The owner cannot judge a selector either, so the model is sent back for a snapshot.
       if (missing)
         return ["block", "Take a snapshot of the tab first, then target the element by its ref."];
       const validNavigation =
@@ -244,7 +256,6 @@ export function browserSession(judge: ReturnType<typeof judgeSession>, profile?:
         v.is(navigationArgs, args) &&
         ["url", "port", "target"].filter((key) => key in args).length === 1;
       const validDialog = tool === "preview_dialog" && v.is(dialogArgs, args);
-      const validScript = tool === "preview_evaluate" && v.is(scriptArgs, args);
       if (!validAction && !validNavigation && !validDialog && !validScript)
         return ["ask", "Browser tool needs approval", JSON.stringify(call, null, 2)];
       return judge.decide(call, ctx);

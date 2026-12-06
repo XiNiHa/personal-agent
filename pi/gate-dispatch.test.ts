@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { hostTool } from "./gate/allowlist.ts";
+import { hostTool, staticTable } from "./gate/allowlist.ts";
 import { capture } from "./gate/capture.ts";
 import { claimant, record, type Call } from "./gate/decider.ts";
 import { families } from "./gate/families.ts";
@@ -150,7 +150,10 @@ test("the deciders are asked in a fixed order and the static table takes what is
     {
       approver: {},
       browser: {},
-      requests: requestDecider(undefined, undefined, () => false),
+      requests: requestDecider(undefined, undefined, {
+        hostStarted: () => false,
+        unattended: () => false,
+      }),
     } as never,
     skillApprovals({} as ExtensionAPI),
     "/workspace",
@@ -584,7 +587,7 @@ test("a failing device rule blocks a device call and no other", async (t) => {
   };
   assert.deepEqual(await reads("read", {}), [null, 0]);
   assert.deepEqual(await reads(host + "preview_status", {}), [null, 0]);
-  assert.deepEqual(await reads(host + "device_screenshot", {}), [null, 0]);
+  assert.deepEqual(await reads(host + "device_screenshot", {}), [null, 1]);
   // A skill call asks once whether the run is scheduled, for its own rule, and the judge reads
   // the conversation once.
   assert.deepEqual(await reads("remove_skill", { name: "fixture" }), [null, 2]);
@@ -1241,4 +1244,177 @@ test("a failed record write preserves only the in-memory grant", async (t) => {
     assert.equal(await call(host + name, { threadId: "started" }), undefined);
   await emit("session_start");
   assert.equal((await call(host + "t3_thread_read", { threadId: "started" }))?.reason, noOwner);
+});
+
+const wake =
+  '[T3 Code: scheduled task "brief" sent this prompt, not the user typing in this chat.]';
+const userEntry = (id: number, content: string) => ({
+  id: String(id),
+  type: "message",
+  message: { role: "user", content },
+});
+
+test("a wake and its host follow-ups hold approval cards until the owner starts a run", async (t) => {
+  const { ctx, call, cards, emit } = await personaSession(t);
+  const branch = [userEntry(0, "Earlier")];
+  Object.assign(ctx.sessionManager, { getBranch: () => branch });
+  const start = async (content: string) => {
+    await emit("before_agent_start");
+    branch.push(userEntry(branch.length, content));
+  };
+  const check = () => call("unknown", {});
+  await start(wake);
+  assert.equal((await check())?.reason, noOwner);
+  await start(sentBy("sender"));
+  await start("Delegated task completed.");
+  branch.push(userEntry(branch.length, "Queued while running"));
+  assert.equal((await check())?.reason, noOwner);
+  assert.deepEqual(cards, []);
+  await start("From the owner");
+  await start(sentBy("sender"));
+  assert.equal(await check(), undefined);
+  assert.equal(cards.length, 1);
+  await emit("before_agent_start", { messageType: "custom" });
+  branch.push(userEntry(branch.length, wake));
+  assert.equal(await check(), undefined);
+  assert.equal(cards.length, 2);
+});
+
+test("a host-opened thread inherits attendance only from its own request", async (t) => {
+  const { ctx, call, cards, emit } = await personaSession(t);
+  const branch = [userEntry(0, sentBy("parent"))];
+  Object.assign(ctx.sessionManager, { getBranch: () => branch });
+  process.env.T3CODE_THREAD_ID = "child";
+  const dir = join(process.env.PERSONAL_AGENT_SESSION_ROOT!, ".state/requests");
+  await mkdir(dir);
+  const path = join(dir, sha256("child"));
+  const item = {
+    from: "other",
+    to: "worker",
+    threadId: "child",
+    askingThread: "parent",
+    at: Date.now(),
+    digest: sha256("Request"),
+  };
+  const check = () => call("unknown", {});
+  assert.equal(await check(), undefined);
+  for (const body of [
+    "invalid",
+    JSON.stringify(item),
+    JSON.stringify({ ...item, unattended: true, threadId: "other" }),
+    JSON.stringify({ ...item, unattended: true, to: "other" }),
+  ]) {
+    await writeFile(path, body);
+    assert.equal(await check(), undefined);
+  }
+  await writeFile(path, JSON.stringify({ ...item, unattended: true }));
+  assert.equal((await check())?.reason, noOwner);
+  assert.match((await call(host + "preview_open", {}))!.reason, /Pass profileId "agent-worker"/);
+  assert.equal(cards.length, 5);
+  await emit("before_agent_start");
+  branch.push(userEntry(1, "From the owner"));
+  assert.equal(await check(), undefined);
+});
+
+test("launches and delegations publish the sending run's attendance", async (t) => {
+  const { ctx, call, emit } = await personaSession(t);
+  const root = process.env.PERSONAL_AGENT_SESSION_ROOT!;
+  process.env.T3CODE_THREAD_ID = "parent";
+  const personas = { worker: { project: "own" }, other: { project: "target" } };
+  await writeFile(join(root, "agent.yaml"), JSON.stringify({ timezone: "UTC", personas }));
+  const branch = [userEntry(0, wake)];
+  Object.assign(ctx.sessionManager, { getBranch: () => branch });
+  for (const content of [wake, "From the owner"]) {
+    branch[0] = userEntry(0, content);
+    for (const [tool, args] of [
+      ["t3_thread_launch", { projectId: "target", title: "Question", message: "Question?" }],
+      ["delegate_task", { task: "Question?" }],
+    ] as const) {
+      const threadId = tool + (content === wake ? "-scheduled" : "-owner");
+      const toolName = host + tool;
+      assert.equal(await call(toolName, args), undefined);
+      await emit("tool_result", {
+        toolName,
+        toolCallId: "id",
+        content: [],
+        structuredContent:
+          tool === "delegate_task"
+            ? { childThreadId: threadId }
+            : { projectId: "target", threadId },
+      });
+      const item = JSON.parse(
+        readFileSync(join(root, ".state/requests", sha256(threadId)), "utf8"),
+      );
+      assert.equal(item.unattended, content === wake ? true : undefined);
+    }
+  }
+});
+
+test("an unattended run skips a claim's custom card", async (t) => {
+  const { ctx, call } = await personaSession(t);
+  Object.assign(ctx.sessionManager, { getBranch: () => [userEntry(0, wake)] });
+  const card = t.mock.fn(async () => true);
+  t.mock.method(staticTable, "decide", () => ({ rule: ["ask", "Review"], card }));
+  assert.equal((await call("unknown", {}))?.reason, noOwner);
+  assert.equal(card.mock.callCount(), 0);
+});
+
+test("a browser action reaches the judge by ref or by selector, and a malformed one goes back", async (t) => {
+  const { ctx, call, cards, judged, emit } = await personaSession(t);
+  Object.assign(ctx.sessionManager, { getBranch: () => [userEntry(0, "Browse")] });
+  const act = (args: object) => call(host + "preview_act", args);
+  for (const args of [
+    { action: "upload" },
+    { action: "click" },
+    { action: "click", locator: "aria-ref=e1", selector: "#search" },
+    { action: "click", selector: "#search", x: 1 },
+  ])
+    assert.equal(
+      (await act(args))?.reason,
+      "Use hover, scroll, click, type, select, drag or press, and give the element by its ref from a snapshot or by a selector.",
+    );
+  assert.equal(
+    (await act({ action: "click", locator: "aria-ref=e1" }))?.reason,
+    "Take a snapshot of the tab first, then target the element by its ref.",
+  );
+  const script = (length: number) =>
+    call(host + "preview_evaluate", { expression: "1".repeat(length) });
+  assert.equal((await script(2001))?.reason, "Keep the expression within 2000 characters.");
+  assert.deepEqual(cards, []);
+  assert.equal(judged.length, 0);
+  await emit("tool_result", {
+    toolName: host + "preview_snapshot",
+    input: {},
+    content: [],
+    structuredContent: {
+      url: "https://example.org",
+      accessibilityTree: '- button "Search" [ref=e1]',
+    },
+  });
+  const line = { snapshotLine: '- button "Search"' };
+  for (const [args, shown] of [
+    [{ action: "click", locator: "aria-ref=e1" }, { locator: line }],
+    [{ action: "click", locator: '- button "Search"' }, {}],
+    [{ action: "click", selector: "#search" }, {}],
+    [{ action: "type", locator: "#query", text: "words" }, {}],
+    [{ action: "select", selector: "#sort", values: ["new"] }, {}],
+    [{ action: "drag", source: "aria-ref=e1", target: "#bin" }, { source: line }],
+  ] as const) {
+    assert.equal(await act(args), undefined);
+    assert.deepEqual(judged.at(-1), {
+      tool: "preview_act",
+      pageUrl: "https://example.org",
+      arguments: { ...args, ...shown },
+    });
+  }
+  assert.equal(await script(2000), undefined);
+  assert.equal(judged.at(-1)?.tool, "preview_evaluate");
+  assert.deepEqual(cards, []);
+  const reviewed = judged.length;
+  for (const expression of ["1", "1".repeat(2001)]) {
+    await call(host + "preview_evaluate", { expression, extra: true });
+    assert.match(cards.at(-1)!, /Browser tool needs approval/);
+  }
+  assert.equal(cards.length, 2);
+  assert.equal(judged.length, reviewed);
 });
