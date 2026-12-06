@@ -184,9 +184,22 @@ export default function gate(
     session.phone?.clear();
     breaker = turnBreaker();
   });
-  pi.on("tool_result", (event) => {
+  pi.on("tool_result", async (event, ctx) => {
+    const run = session.runs.current;
     const tool = { name: event.toolName, hostTool: hostTool(event.toolName) };
-    return claimant(deciders(session), tool)?.observe?.(event, tool);
+    const patch = await claimant(deciders(session), tool)?.observe?.(event, tool);
+    if (!run || event.parentToolCallId !== undefined) return patch;
+    let status;
+    try {
+      status = run.status(ctx);
+    } catch {
+      return patch;
+    }
+    return {
+      structuredContent: patch?.content ? undefined : event.structuredContent,
+      ...patch,
+      content: [...(patch?.content ?? event.content), { type: "text", text: status }],
+    };
   });
   const dir = dirname(import.meta.dirname);
   sandboxTools(pi, dir);

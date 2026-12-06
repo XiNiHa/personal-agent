@@ -1423,6 +1423,101 @@ test("a browser action reaches the judge by ref or by selector, and a malformed 
   assert.equal(judged.length, reviewed);
 });
 
+const emptyStatus = {
+  type: "text",
+  text: "\n[harness] run: 0 min, 0 turns | tokens: 0 in (0 cached), 0 out | calls: 0 run, 0 not run",
+};
+
+test("tool results report elapsed whole minutes, current context and cumulative counters", async (t) => {
+  const { emit, call, ctx } = await personaSession(t);
+  let now = 0;
+  t.mock.method(Date, "now", () => now);
+  const content = [{ type: "text", text: "result" }];
+  const result = () => emit("tool_result", { toolName: "read", content });
+  await emit("before_agent_start");
+  assert.deepEqual(await result(), {
+    content: [...content, emptyStatus],
+    structuredContent: undefined,
+  });
+  let tokens = 90_000;
+  Object.assign(ctx, { getContextUsage: () => ({ tokens }) });
+  const usage = {
+    input: 20_000,
+    cacheRead: 550_000,
+    cacheWrite: 30_000,
+    output: 7123,
+    cost: { total: 0.21 },
+  };
+  for (let turn = 0; turn < 2; turn++)
+    await emit("message_end", { message: { role: "assistant", usage } });
+  await call("read", {});
+  await call("mcp__held", {});
+  ctx.hasUI = false;
+  await call("mcp__held", {});
+  now = 779_999;
+  tokens = 48_000;
+  assert.deepEqual(await result(), {
+    content: [
+      ...content,
+      {
+        type: "text",
+        text: "\n[harness] run: 12 min, 2 turns | context: 48K tokens | tokens: 1.2M in (1.1M cached), 14.2K out | cost: $0.42 | calls: 2 run, 1 not run",
+      },
+    ],
+    structuredContent: undefined,
+  });
+});
+
+test("an error result keeps its structured content and image before the status line", async (t) => {
+  const { emit } = await personaSession(t);
+  await emit("before_agent_start");
+  const content = [
+    { type: "text", text: "error" },
+    { type: "image", mimeType: "image/png", data: "AQ==" },
+  ];
+  const structuredContent = { reason: "failed" };
+  assert.deepEqual(
+    await emit("tool_result", {
+      toolName: "mcp__example",
+      isError: true,
+      content,
+      structuredContent,
+    }),
+    {
+      content: [...content, emptyStatus],
+      structuredContent,
+    },
+  );
+});
+
+test("nested results and results outside a run receive no status line", async (t) => {
+  const { emit } = await personaSession(t);
+  const result = { toolName: "read", content: [] };
+  assert.equal(await emit("tool_result", result), undefined);
+  await emit("before_agent_start");
+  assert.equal(await emit("tool_result", { ...result, parentToolCallId: "outer" }), undefined);
+});
+
+test("the status line follows the device decider's filtered result", async (t) => {
+  const { emit } = await personaSession(t);
+  await emit("before_agent_start");
+  const structuredContent = { devices: [], open: [], hidden: true };
+  const content = [{ type: "text", text: JSON.stringify(structuredContent) }];
+  assert.deepEqual(
+    await emit("tool_result", {
+      toolName: host + "device_list",
+      input: {},
+      content,
+      structuredContent,
+    }),
+    {
+      content: [{ type: "text", text: '{"devices":[],"open":[]}' }, emptyStatus],
+      details: {},
+      structuredContent: undefined,
+    },
+  );
+});
+
 test("a compaction while a run is prepared is charged to that run, and an idle one to none", async (t) => {
   const { root, emit } = await personaSession(t);
   const usage = { input: 5, output: 3, cacheRead: 2, cacheWrite: 1, cost: { total: 0.5 } };
@@ -1446,6 +1541,24 @@ test("a compaction while a run is prepared is charged to that run, and an idle o
     .split("\n")
     .map((line) => JSON.parse(line).cost);
   assert.deepEqual(costs, [1, 0.5, 0]);
+});
+
+test("a failing status keeps the device decider's filtered result", async (t) => {
+  const { emit, ctx } = await personaSession(t);
+  await emit("before_agent_start");
+  ctx.getContextUsage = () => {
+    throw new Error("Stale context");
+  };
+  const structuredContent = { devices: [], open: [], hidden: true };
+  assert.deepEqual(
+    await emit("tool_result", {
+      toolName: host + "device_list",
+      input: {},
+      content: [{ type: "text", text: JSON.stringify(structuredContent) }],
+      structuredContent,
+    }),
+    { content: [{ type: "text", text: '{"devices":[],"open":[]}' }], details: {} },
+  );
 });
 
 test("a settled run sums every model charge, gate decisions and judge attempts", async (t) => {
@@ -1488,6 +1601,8 @@ test("a settled run sums every model charge, gate decisions and judge attempts",
   await emit("session_compact", { compactionEntry: {}, reason: "threshold" });
   await emit("message_end", { message: { role: "toolResult", usage } });
   await emit("message_end", { message: { role: "toolResult" } });
+  const result = { toolName: "read", content: [], usage };
+  assert.match(JSON.stringify(await emit("tool_result", result)), / 2 turns .* cost: \$0\.88 /);
   now += 1600;
   await emit("agent_settled");
   const path = join(root, ".state/runs.log");
