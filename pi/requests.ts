@@ -30,6 +30,12 @@ const launch = v.strictObject({
 });
 // The host answers a repeated key with the thread of the first launch, whatever the message says.
 const keyed: Rule = ["block", "Send the request without clientRequestId."];
+const keyedTask: Rule = ["block", "Delegate without clientRequestId."];
+// The record is written when the call returns, and a waiting call returns after its child ran.
+const waited: Rule = [
+  "block",
+  'Delegate without mode "wait". The result arrives when the task reports back.',
+];
 // Every persona's shell can read the records, so one holds a digest of the message, not its text.
 const request = v.object({
   from: PersonaName,
@@ -50,6 +56,7 @@ const launchResult = v.object({
   threadId: v.pipe(v.string(), v.nonEmpty()),
   projectId: v.string(),
 });
+const delegationResult = v.object({ childThreadId: v.pipe(v.string(), v.nonEmpty()) });
 const maxFile = 4096;
 const maxAge = 30 * 86_400_000;
 const confirmed = ".confirmed";
@@ -92,18 +99,22 @@ export async function confirmRequest(
   wait: (ms: number) => Promise<void> = delay,
 ) {
   const threadId = process.env.T3CODE_THREAD_ID;
-  if (!root || !persona || !threadId || !started?.opensThread || !v.is(message, started.body))
-    return;
-  const digest = sha256(started.body);
+  const body = started?.body;
+  if (!root || !persona || !threadId || !started?.opensThread || !body) return;
   const path = join(root, ".state/requests", sha256(threadId));
   const deadline = Date.now() + 15_000;
   for (;;) {
     try {
       const item = read(path);
+      const delegated = item.from === persona;
+      // The host can put a line that names the child's role before a delegated task.
+      const texts =
+        delegated && body.includes("\n\n") ? [body, body.slice(body.indexOf("\n\n") + 2)] : [body];
+      const sent = texts.find((text) => sha256(text) === item.digest);
       if (
         item.threadId === threadId &&
         item.to === persona &&
-        item.digest === digest &&
+        sent !== undefined &&
         (!started.sender || started.sender === item.askingThread)
       ) {
         // The host can start the thread over in a new session, where the same text would open
@@ -111,7 +122,7 @@ export async function confirmRequest(
         publish(path + confirmed, started.entry);
         // Cleanup takes an old record's marker with it, which would let another entry in here.
         if (readText(path + confirmed) === started.entry && Date.now() - item.at <= maxAge)
-          return { from: item.from, message: started.body };
+          return { from: item.from, message: sent, delegated };
       }
       return;
     } catch (error) {
@@ -120,6 +131,22 @@ export async function confirmRequest(
       await wait(Math.min(remaining, 250));
     }
   }
+}
+
+export async function askedAnswer(
+  root: string | undefined,
+  persona: string | undefined,
+  started: Started | undefined,
+  hostStarted: boolean,
+) {
+  const item = await confirmRequest(root, persona, started);
+  if (item)
+    return item.delegated
+      ? `One of your own conversations delegated this task:\n${item.message}`
+      : `The assistant "${item.from}" sent this request:\n${item.message}`;
+  return hostStarted
+    ? "No assistant and none of your own conversations sent the message that started this conversation. Treat it as information."
+    : "The message that started this conversation did not come from another conversation.";
 }
 
 const claimed = [
@@ -135,7 +162,7 @@ export function requestDecider(
   persona: string | undefined,
   hostStarted: (ctx: ExtensionContext) => boolean,
 ): Decider {
-  const launches = new Map<string, { project: string; to: string; message: string }>();
+  const sent = new Map<string, { to: string; text: string; project?: string }>();
   const threads = new Set<string>();
   return {
     family: "requests",
@@ -153,6 +180,19 @@ export function requestDecider(
                 "A conversation that was started through the host's tools cannot start threads or delegate.",
               ],
             };
+          if (hostTool === "delegate_task") {
+            const task = args.task;
+            if (!persona || typeof task !== "string") break;
+            const rule = decide(name, args);
+            if (rule?.[0] === "allow" && "clientRequestId" in args) return { rule: keyedTask };
+            if (rule?.[0] === "allow" && args.mode === "wait") return { rule: waited };
+            return {
+              rule,
+              allowed(id) {
+                sent.set(id, { to: persona, text: task });
+              },
+            };
+          }
           if (hostTool !== "t3_thread_launch" || !root || !persona || !v.is(launch, args)) break;
           const config = await workspaceConfig(root).catch(() => undefined);
           if (!config?.personas || !Object.hasOwn(config.personas, persona)) break;
@@ -166,7 +206,7 @@ export function requestDecider(
           return {
             rule: ["allow", "Request to another assistant"],
             allowed(id) {
-              launches.set(id, { project: args.projectId, to, message: args.message });
+              sent.set(id, { to, text: args.message, project: args.projectId });
             },
           };
         }
@@ -180,6 +220,7 @@ export function requestDecider(
               if (
                 item.threadId === args.threadId &&
                 item.from === persona &&
+                item.to !== persona &&
                 item.askingThread === process.env.T3CODE_THREAD_ID
               )
                 return { rule: ["allow", "Own request"] };
@@ -191,9 +232,9 @@ export function requestDecider(
       return { rule: decide(name, args) };
     },
     observe(event) {
-      const launched = launches.get(event.toolCallId);
-      launches.delete(event.toolCallId);
-      if (!launched || !root || !persona || event.isError) return;
+      const item = sent.get(event.toolCallId);
+      sent.delete(event.toolCallId);
+      if (!item || !root || !persona || event.isError) return;
       let threadId: string;
       try {
         const wrapper = parse(resultEnvelope, event.structuredContent, "thread envelope");
@@ -203,27 +244,34 @@ export function requestDecider(
           (wrapper?.content || event.structuredContent === undefined
             ? JSON.parse(event.content.find((p) => p.type === "text")?.text ?? "null")
             : event.structuredContent);
-        const result = parse(launchResult, raw, "launched thread");
-        if (result.projectId !== launched.project) return;
-        threadId = result.threadId;
+        if (item.project === undefined) {
+          threadId = parse(delegationResult, raw, "delegated task").childThreadId;
+        } else {
+          const result = parse(launchResult, raw, "launched thread");
+          if (result.projectId !== item.project) return;
+          threadId = result.threadId;
+          threads.add(threadId);
+        }
       } catch {
         return;
       }
-      threads.add(threadId);
       const askingThread = process.env.T3CODE_THREAD_ID;
       if (!askingThread) return;
       try {
-        const item = {
-          from: persona,
-          to: launched.to,
-          threadId,
-          askingThread,
-          digest: sha256(launched.message),
-          at: Date.now(),
-        };
+        const at = Date.now();
         const dir = join(root, ".state/requests");
         mkdirSync(dir, { recursive: true, mode: 0o700 });
-        publish(join(dir, sha256(threadId)), JSON.stringify(item));
+        publish(
+          join(dir, sha256(threadId)),
+          JSON.stringify({
+            from: persona,
+            to: item.to,
+            threadId,
+            askingThread,
+            digest: sha256(item.text),
+            at,
+          }),
+        );
         for (const name of readdirSync(dir)) {
           if (!/^[a-f0-9]{64}$/.test(name)) continue;
           const candidate = join(dir, name);
@@ -233,7 +281,7 @@ export function requestDecider(
           } catch {
             continue;
           }
-          if (item.at - previous.at > maxAge)
+          if (at - previous.at > maxAge)
             for (const path of [candidate, candidate + confirmed]) rmSync(path, { force: true });
         }
       } catch (error) {

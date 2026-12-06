@@ -490,28 +490,37 @@ test("tool routing, session context, browser snapshots and private audit", async
     cards.length = 0;
     assert.equal(await call("preview_status"), undefined);
     assert.ok((await call("preview_open"))?.block);
+    assert.ok((await call("preview_open", { profileId: "profile-first" }))?.block);
     ctx.hasUI = true;
     assert.equal(await call("preview_status"), undefined);
     assert.equal(cards.length, 0);
     approve = true;
-    const opened = (tabId: string, profileId: string) =>
+    const profiles = [
+      { id: "default", name: "Default" },
+      { id: "profile-first", name: "agent-first" },
+      { id: "profile-second", name: "agent-second" },
+    ];
+    const result = (tool: string, structuredContent: object, input: object = {}) =>
       handlers.get("tool_result")!(
-        {
-          toolName: prefix + "preview_open",
-          input: { profileId },
-          content: [],
-          structuredContent: { tabId },
-          isError: false,
-        },
+        { toolName: prefix + tool, input, content: [], structuredContent, isError: false },
         ctx,
       );
-    await opened("a", "agent-first");
-    await opened("b", "agent-first");
+    const opened = (tabId: string, profileId: string, listed = profiles, asked = "agent-first") =>
+      result(
+        "preview_open",
+        { tabId, tabs: [{ tabId, profileId }], profiles: listed },
+        { profileId: asked },
+      );
+    await opened("a", "profile-first");
+    await opened("b", "profile-first");
     await opened("theirs", "default");
+    await result("preview_open", { tabId: "unlisted", profiles }, { profileId: "agent-first" });
+    await result("preview_open", { tabId: "a", profiles }, { profileId: "agent-first" });
     const viewer = [
       ["preview_snapshot", {}],
       ["preview_open", { tabId: "a", open: true }],
       ["preview_open", { profileId: "agent-first" }],
+      ["preview_open", { tabId: "a", profileId: "agent-first", reuseExistingTab: false }],
       ["preview_wait_for", { text: "ready" }],
       ["preview_resize", { mode: "fill" }],
       ["preview_set_appearance", { colorScheme: "dark" }],
@@ -522,18 +531,84 @@ test("tool routing, session context, browser snapshots and private audit", async
     ] as const;
     for (const [tool, input] of viewer) assert.equal(await call(tool, input), undefined);
     assert.equal(cards.length, 0);
-    for (const input of [
+    const foreign = [
       {},
       { profileId: "agent-second" },
+      { profileId: "profile-second" },
       { tabId: "theirs" },
+      { tabId: "theirs", profileId: "agent-first" },
       { tabId: "a", reuseExistingTab: false },
-    ])
-      await call("preview_open", input);
-    assert.equal(cards.length, 4);
-    assert.match(cards[3], /own browser profile, agent-first/);
-    await call("preview_snapshot", { tabId: "theirs" });
-    assert.match(cards[4], /not opened with this assistant/);
+    ];
+    for (const input of foreign)
+      assert.match(
+        JSON.stringify(await call("preview_open", input)),
+        /scheduled run opens tabs only with this assistant's own browser profile. Pass profileId \\"agent-first\\"/,
+      );
+    assert.equal(cards.length, 0);
+    const [wake] = messages.splice(0, 1);
+    for (const input of foreign) await call("preview_open", input);
+    assert.equal(cards.length, foreign.length);
+    assert.match(cards.at(-1)!, /own browser profile, agent-first/);
+    for (const tabId of ["theirs", "unlisted"]) {
+      await call("preview_snapshot", { tabId });
+      assert.match(cards.at(-1)!, /not opened with this assistant/);
+    }
+    assert.equal(cards.length, foreign.length + 2);
     cards.length = 0;
+    const byName =
+      /Give this assistant's browser profile by its name. Pass profileId \\"agent-first\\"/;
+    const byId = () => call("preview_open", { profileId: "profile-first" });
+    assert.match(JSON.stringify(await byId()), byName);
+    const explicit = async (tabId: string, asks: boolean) => {
+      cards.length = 0;
+      await call("preview_snapshot", { tabId });
+      assert.equal(cards.length, asks ? 1 : 0);
+    };
+    await opened("a", "default", profiles, "default");
+    await explicit("a", true);
+    await result(
+      "preview_open",
+      { tabId: "a", tabs: [{ tabId: "a", profileId: "profile-first" }], profiles },
+      { tabId: "a" },
+    );
+    await explicit("a", false);
+    await result("preview_navigate", { tabId: "a", url: "https://a.example/" }, { tabId: "a" });
+    await explicit("a", false);
+    await opened("stray", "profile-first", profiles, "default");
+    await explicit("stray", true);
+    const renamed = [
+      { id: "profile-first", name: "renamed" },
+      { id: "profile-renamed", name: "agent-first" },
+    ];
+    await result("preview_status", { tabId: null, profiles: renamed });
+    await explicit("a", true);
+    await byId();
+    assert.equal(cards.length, 2);
+    assert.match(
+      JSON.stringify(await call("preview_open", { profileId: "profile-renamed" })),
+      byName,
+    );
+    await opened("moved", "profile-renamed", renamed);
+    await explicit("moved", false);
+    for (const [listed, own] of [
+      [[{ id: "profile-first", name: "Agent-First" }], "profile-first"],
+      [
+        [
+          { id: "agent-first", name: "Other" },
+          { id: "profile-first", name: "agent-first" },
+        ],
+        "agent-first",
+      ],
+    ] as const) {
+      await opened("named", "profile-first", [...listed]);
+      await explicit("named", own !== "profile-first");
+      await opened("same-id", "agent-first", [...listed]);
+      await explicit("same-id", own !== "agent-first");
+    }
+    await result("preview_status", { tabId: null, profiles });
+    await explicit("a", false);
+    cards.length = 0;
+    messages.unshift(wake);
     const url = "https://private.example/";
     const typed = "private typed phrase";
     const observe = (tabId: string, tree: string) =>

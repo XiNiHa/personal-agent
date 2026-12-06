@@ -14,6 +14,10 @@ const page = v.object({
   accessibilityTree: v.optional(v.string()),
 });
 type Page = v.InferOutput<typeof page>;
+const listing = v.object({
+  profiles: v.array(v.object({ id: v.string(), name: v.string() })),
+  tabs: v.optional(v.array(v.object({ tabId: v.string(), profileId: v.optional(v.string()) }))),
+});
 type Args = Record<string, unknown>;
 const str = v.string();
 const optionalString = v.optional(str);
@@ -109,11 +113,13 @@ function element(tree: string | undefined, locator: unknown) {
 
 export function browserSession(judge: ReturnType<typeof judgeSession>, profile?: string) {
   const pages = new Map<string, Page>();
-  const own = new Set<string>();
+  const profileOf = new Map<string, string>();
+  let ownProfile: string | undefined;
+  const owns = (tabId: string) => ownProfile !== undefined && profileOf.get(tabId) === ownProfile;
   return {
     observe(event: ToolResultEvent, tool: string) {
       const id = typeof event.input.tabId === "string" ? event.input.tabId : "";
-      if (tool === "t3_preview_close") own.delete(id);
+      if (tool === "t3_preview_close") profileOf.delete(id);
       if (
         ![
           "preview_snapshot",
@@ -141,9 +147,24 @@ export function browserSession(judge: ReturnType<typeof judgeSession>, profile?:
           wrapper?.structuredContent ??
           event.structuredContent ??
           JSON.parse(blocks[tool === "preview_snapshot" && blocks.length > 1 ? 1 : 0].text);
+        const listed = v.is(listing, raw) ? raw : undefined;
+        // The host looks a profile up by id first and then by name, whatever the case.
+        if (listed && profile)
+          ownProfile = (
+            listed.profiles.find((p) => p.id === profile) ??
+            listed.profiles.find((p) => p.name.toLowerCase() === profile.toLowerCase())
+          )?.id;
         const result = parse(page, raw, "browser page");
-        if (tool === "preview_open" && result.tabId && event.input.profileId === profile && profile)
-          own.add(result.tabId);
+        // An open that reuses a tab leaves it in the profile it had, whatever profile was asked for.
+        const actual = listed?.tabs?.find((row) => row.tabId === result.tabId)?.profileId;
+        const asked = profile !== undefined && event.input.profileId === profile;
+        if (
+          tool === "preview_open" &&
+          result.tabId &&
+          actual !== undefined &&
+          (asked || profileOf.has(result.tabId))
+        )
+          profileOf.set(result.tabId, actual);
         const key = result.tabId ?? id;
         if (id && key !== id) return;
         const cached = pages.get(key);
@@ -163,9 +184,22 @@ export function browserSession(judge: ReturnType<typeof judgeSession>, profile?:
     },
     async decide(tool: string, args: Args, ctx: ExtensionContext): Promise<Rule> {
       const named = typeof args.tabId === "string" ? args.tabId : undefined;
-      const reopens = named !== undefined && own.has(named) && args.reuseExistingTab !== false;
+      const ownTab = named !== undefined && owns(named);
+      const reopens = ownTab && args.reuseExistingTab !== false;
       // A tab opened without a profile gets the owner's own logins.
-      if (tool === "preview_open" && !reopens && (!profile || args.profileId !== profile))
+      const opens = profile && args.profileId === profile && (named === undefined || ownTab);
+      if (tool === "preview_open" && !reopens && !opens) {
+        // The profile behind an id seen earlier may have been renamed since.
+        if (profile && ownProfile !== undefined && args.profileId === ownProfile)
+          return [
+            "block",
+            `Give this assistant's browser profile by its name. Pass profileId "${profile}".`,
+          ];
+        if (profile && judge.scheduled(ctx))
+          return [
+            "block",
+            `A scheduled run opens tabs only with this assistant's own browser profile. Pass profileId "${profile}".`,
+          ];
         return [
           "ask",
           profile
@@ -173,7 +207,8 @@ export function browserSession(judge: ReturnType<typeof judgeSession>, profile?:
             : "Opening a browser tab outside a persona session needs approval",
           JSON.stringify({ tool, arguments: args }, null, 2),
         ];
-      if (named !== undefined && !own.has(named) && tool !== "preview_open")
+      }
+      if (named !== undefined && !owns(named) && tool !== "preview_open")
         return [
           "ask",
           "This tab was not opened with this assistant's browser profile",

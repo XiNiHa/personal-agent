@@ -17,7 +17,7 @@ import { harnessVersion, versionCheck } from "./harness-version.ts";
 import { idlePolling } from "./idle-polling.ts";
 import { judgeSession, modelJudge, type Judge, type Rule } from "../judge.ts";
 import { PhoneError, phoneSession, registerPhone } from "../phone.ts";
-import { confirmRequest, requestDecider } from "../requests.ts";
+import { askedAnswer, requestDecider } from "../requests.ts";
 import { sandboxTools } from "../sandbox-tools.ts";
 import { SkillError, skillApprovals, writtenSkills } from "../skill-tools.ts";
 import { trustedTools } from "../trusted-tools.ts";
@@ -154,7 +154,13 @@ export default function gate(
     root,
     undefined,
     (ctx) => session.approver.beginDue(ctx),
-    (ctx) => confirmRequest(root, persona, session.approver.hostMessage(ctx)),
+    (ctx) =>
+      askedAnswer(
+        root,
+        persona,
+        session.approver.hostMessage(ctx),
+        session.approver.hostStarted(ctx),
+      ),
   );
   calendar(pi);
   pi.on("session_start", async (_event, ctx) => {
