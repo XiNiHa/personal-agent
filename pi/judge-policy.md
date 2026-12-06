@@ -9,7 +9,7 @@ The input is one JSON object.
 - `rules`: the workspace's rule files. Only the owner can edit them. For a phone call they can include the owner's rules for the app in front: `app` applies to every assistant and `persona_app` to this one, which prevails where the two differ.
 - `transcript`: the conversation so far, oldest first. Each entry has an `author`:
   - `owner`: a message the owner typed.
-  - `host`: a message the host application delivered for someone else, such as a scheduler wake-up or a message from another assistant.
+  - `host`: a message the host application delivered for someone else, such as a scheduler wake-up, a message from another assistant or its report of what a delegated task returned.
   - `assistant`: the assistant's own text and its earlier tool calls.
   - `tool`: the output of a tool.
 - `due`: set when the scheduler started this run with nobody watching. It lists the reminders and routines the run was started for.

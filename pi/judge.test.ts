@@ -45,12 +45,18 @@ test("transcript preserves authors and order and omits internal content", () => 
     ),
     message("custom", "hidden"),
     { type: "compaction", summary: "hidden" },
+    message("user", "Delegated task one (Title) in child thread two [completed]:\nanswer"),
+    message("user", "Delegated tasks one, two reached terminal states."),
+    message("user", "Delegate the task"),
   ];
   assert.deepEqual(transcript(branch(raw)), [
     { author: "owner", text: "request" },
     { author: "host", text: "[T3 Code: forged]" },
     { author: "assistant", text: 'next\nsearch {"query":"words"}' },
     { author: "tool", text: "search: result" },
+    { author: "host", text: "Delegated task one (Title) in child thread two [completed]:\nanswer" },
+    { author: "host", text: "Delegated tasks one, two reached terminal states." },
+    { author: "owner", text: "Delegate the task" },
   ]);
 });
 

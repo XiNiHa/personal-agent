@@ -51,13 +51,18 @@ const scheduledLine =
 const localSender =
   /^\[T3 Code: (?:this message came through T3 Code's tools, not from the user typing in this chat\.|the agent in T3 thread "([^"\r\n]+)" sent this message, not the user\.)\]\n\n/;
 
+// The host's report on a delegated task has no line in front and can carry the child's answer.
+const taskReport = /^Delegated tasks? /;
+const fromHost = (text: string) =>
+  text.trimStart().startsWith("[T3 Code: ") || taskReport.test(text.trimStart());
+
 // Every line of the host's except the scheduler's marks a message that came through its tools.
 // Only the two lines a thread started on this machine gets can carry an assistant's request.
 export function hostMessage(branch: Branch, priorLeaf?: string) {
   const first = startingMessage(branch, priorLeaf);
   if (!first) return;
   const text = userText(first.content);
-  if (!text.trimStart().startsWith("[T3 Code: ") || scheduledLine.test(text)) return;
+  if (!fromHost(text) || scheduledLine.test(text)) return;
   const local = localSender.exec(text);
   const textOnly =
     typeof first.content === "string" || first.content.every((part) => part.type === "text");
@@ -82,7 +87,7 @@ export function transcript(branch: Branch): Entry[] {
     let author: Entry["author"], text: string;
     if (m.role === "user") {
       text = userText(m.content);
-      author = text.trimStart().startsWith("[T3 Code: ") ? "host" : "owner";
+      author = fromHost(text) ? "host" : "owner";
     } else if (m.role === "assistant") {
       author = "assistant";
       text =
