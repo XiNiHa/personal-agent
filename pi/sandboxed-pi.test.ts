@@ -60,9 +60,11 @@ test(
       probe,
       `
       import { sandboxTools } from ${JSON.stringify(join(import.meta.dirname, "sandbox-tools.ts"))};
-      import { writeFile } from "node:fs/promises";
+      import { mkdir, writeFile } from "node:fs/promises";
       export default function (pi) {
         pi.on("session_start", async () => {
+          await mkdir("/tmp/web");
+          await writeFile("/tmp/web/page", "saved");
           let sql, write;
           sandboxTools({ on() {}, registerTool(tool) { if (tool.name === "sql") sql = tool; if (tool.name === "write") write = tool; } },
             ${JSON.stringify(import.meta.dirname)});
@@ -114,6 +116,11 @@ test(
     if echo changed > data/records.tsv 2>/dev/null; then exit 1; fi
     test -w memory
     test ! -w /tmp
+    test "$(cat /tmp/web/page)" = saved
+    if echo changed > /tmp/web/page; then exit 1; fi
+    echo changed > "$TMPDIR/replacement"
+    if mv -f "$TMPDIR/replacement" /tmp/web/page; then exit 1; fi
+    test "$(cat /tmp/web/page)" = saved
     test -w "$TMPDIR"
     echo confined
   `,

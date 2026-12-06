@@ -89,6 +89,19 @@ test("CLI arguments keep option-like input literal and bind the session persona"
     "--",
     "--allow-private",
   ]);
+  for (const save of [true, false]) {
+    assert.deepEqual(cliArgs("fetch", { url: "--allow-private", save }, root, cwd), [
+      "fetch",
+      ...(save ? ["--save", "/tmp/web"] : []),
+      "--",
+      "--allow-private",
+    ]);
+    for (const length of [200, 201])
+      assert.equal(
+        action("fetch", { url: "x".repeat(length), save }),
+        length === 200 ? "allow" : "judge",
+      );
+  }
   assert.deepEqual(cliArgs("search", { query: "--max" }, root, cwd), ["search", "--", "--max"]);
   assert.deepEqual(
     cliArgs("notify", { title: "--workspace", body: "text", link: "url" }, root, cwd),
