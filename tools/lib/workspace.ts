@@ -79,6 +79,15 @@ const PersonaConfig = v.nullable(
     calendar: v.optional(v.object({ read_without_asking: v.optional(v.array(v.string())) })),
   }),
 );
+const wholeLimit = v.optional(v.pipe(v.number(), v.integer(), v.minValue(1)));
+const Budget = v.strictObject({
+  minutes: wholeLimit,
+  calls: wholeLimit,
+  cost: v.optional(v.pipe(v.number(), v.finite(), v.gtValue(0))),
+  delegations: wholeLimit,
+});
+export type Budget = v.InferOutput<typeof Budget>;
+
 export const Config = v.pipe(
   v.object({
     devices: v.optional(
@@ -116,6 +125,7 @@ export const Config = v.pipe(
     ),
     gate: v.optional(
       v.object({
+        budget: v.optional(Budget),
         model: v.optional(v.pipe(v.string(), v.regex(/^[^/\s]+\/[^\s/]+(?:\/[^\s/]+)*$/))),
       }),
     ),

@@ -6,7 +6,17 @@ import { record, type Args, type Decider } from "./decider.ts";
 
 export const hostPrefix = /^mcp__t3[-_]code__/;
 export const concealed = ["grep", "find", "ls", "powershell"];
-const scoped = ["bash", "read", "edit", "write", "commit", "notify", "due", "done", "tool_search"];
+export const scoped = [
+  "bash",
+  "read",
+  "edit",
+  "write",
+  "commit",
+  "notify",
+  "due",
+  "done",
+  "tool_search",
+];
 const listed = [
   "send_to_user",
   "request_secret",

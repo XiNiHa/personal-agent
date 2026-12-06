@@ -144,6 +144,12 @@ export function judgeSession(
     anonymous ? undefined : wakeId(ctx.sessionManager.getBranch(), priorLeaf);
   const hostStarted = (ctx: ExtensionContext) =>
     anonymous || branchHostStarted(ctx.sessionManager.getBranch(), priorLeaf);
+  const originReader = () => {
+    const leaf = priorLeaf;
+    return anonymous
+      ? () => "extension" as const
+      : (ctx: ExtensionContext) => runOrigin(ctx.sessionManager.getBranch(), leaf);
+  };
   return {
     start(ctx: ExtensionContext, byExtension = false) {
       anonymous = true;
@@ -151,15 +157,9 @@ export function judgeSession(
       priorLeaf = ctx.sessionManager.getBranch().at(-1)?.id;
       anonymous = byExtension;
     },
-    originReader() {
-      const leaf = priorLeaf;
-      return anonymous
-        ? () => "extension" as const
-        : (ctx: ExtensionContext) => runOrigin(ctx.sessionManager.getBranch(), leaf);
-    },
-    unattended(ctx: ExtensionContext) {
-      if (anonymous) return false;
-      const origin = runOrigin(ctx.sessionManager.getBranch(), priorLeaf);
+    originReader,
+    unattended(ctx: ExtensionContext, readOrigin = originReader()) {
+      const origin = readOrigin(ctx);
       return origin === "scheduler" || (origin === "host" && unattendedRequest(root, persona));
     },
     scheduled: (ctx: ExtensionContext) => wakeOf(ctx) !== undefined,

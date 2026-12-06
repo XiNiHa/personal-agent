@@ -169,9 +169,18 @@ export default function gate(
       // A run whose boundary could not be taken counts as started through the host's tools.
       if (source) sections.run_origin = originText[taken ? source.kind : "host"];
       else delete sections.run_origin;
+      const origin = approver.originReader();
+      const config = root ? await workspaceConfig(root).catch(() => undefined) : undefined;
       // A start that failed before its run began never settles and leaves its record behind.
       runs.live = false;
-      runs.current = runRecord(ctx.sessionManager.getSessionId(), persona, approver.originReader());
+      runs.current = runRecord(
+        ctx.sessionManager.getSessionId(),
+        persona,
+        origin,
+        config?.gate?.budget,
+        approver.unattended,
+        persona ? config?.personas?.[persona]?.project : undefined,
+      );
       for (const usage of runs.early.splice(0)) runs.current.spend(usage);
       runs.current.context(ctx);
     }
@@ -297,6 +306,8 @@ export default function gate(
     const name = event.toolName;
     const id = event.toolCallId;
     const outcome: Outcome = { decision: "blocked", rule: "Invalid tool request", argsHash: "" };
+    let delegation = false;
+    let budgetReason: string | undefined;
     let changed: Claim["changed"];
     let allowed: Claim["allowed"];
     try {
@@ -305,7 +316,11 @@ export default function gate(
       outcome.argsHash = createHash("sha256").update(json).digest("hex");
       const call: Call = { name, id, hostTool: hostTool(name), input, ctx };
       const refusal = precondition(turn, stale);
-      const settled: Settled = refusal ? { rule: refusal } : await settle(call, current, turn);
+      delegation = run?.delegation(call) ?? false;
+      if (!refusal) budgetReason = run?.budgetReason(name, delegation, ctx);
+      const rule: Rule | undefined =
+        refusal ?? (budgetReason ? ["block", budgetReason] : undefined);
+      const settled: Settled = rule ? { rule } : await settle(call, current, turn);
       const [action, reason, description, detail, review] = settled.rule;
       const claim = settled.claim;
       outcome.reviewed = review;
@@ -341,13 +356,24 @@ export default function gate(
       outcome.rule = e instanceof SkillError || e instanceof PhoneError ? e.message : failed;
     }
     recheck(outcome, current, turn, changed);
+    if (outcome.decision !== "blocked") {
+      budgetReason = run?.budgetReason(name, delegation, ctx);
+      if (budgetReason) {
+        outcome.decision = "blocked";
+        outcome.rule = budgetReason;
+      }
+    }
+    if (budgetReason && outcome.rule === budgetReason && run?.budgetBlocked()) {
+      outcome.rule += " This run was stopped because it went on after its budget was used.";
+      ctx.abort();
+    }
     try {
       audit(name, outcome);
     } catch {
       run?.call(name, "blocked");
       return { block: true, reason: "Ask the owner to restore the gate audit log." };
     }
-    run?.call(name, outcome.decision);
+    run?.call(name, outcome.decision, delegation);
     if (
       outcome.reviewed &&
       turn === breaker &&

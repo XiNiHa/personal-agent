@@ -1667,6 +1667,7 @@ test("a settled run sums every model charge, gate decisions and judge attempts",
     persona: "worker",
     origin: "owner",
     seconds: 2,
+    delegations: 0,
     turns: 2,
     input: 52,
     output: 28,
@@ -1716,6 +1717,7 @@ test("an immediately settled run starts with fresh counters", async (t) => {
     seconds: second.seconds,
     session: "session",
     persona: "worker",
+    delegations: 0,
     origin: "extension",
     turns: 0,
     input: 0,
@@ -1735,4 +1737,187 @@ test("a runs.log write failure leaves the gate usable", async (t) => {
   await emit("before_agent_start");
   await emit("agent_settled");
   assert.equal(await call("read", {}), undefined);
+});
+
+async function budgetSession(t: TestContext, initialBudget: object, useModelJudge = false) {
+  const session = await personaSession(t, undefined, useModelJudge);
+  const path = join(session.root, "agent.yaml");
+  const configure = (budget: object) =>
+    writeFile(
+      path,
+      JSON.stringify({
+        timezone: "UTC",
+        gate: { budget },
+        personas: { worker: { project: "own" }, other: { project: "target" } },
+      }),
+    );
+  await configure(initialBudget);
+  const branch = [userEntry(0, "Earlier")];
+  Object.assign(session.ctx.sessionManager, { getBranch: () => branch });
+  const start = async (text = wake) => {
+    await session.emit("before_agent_start", { prompt: text });
+    branch.push(userEntry(branch.length, text));
+  };
+  const status = () => session.emit("tool_result", { toolName: "read", content: [] });
+  return { ...session, path, configure, start, status };
+}
+
+for (const [key, limit] of [
+  ["minutes", "1 of 1 minutes"],
+  ["calls", "1 of 1 calls"],
+  ["cost", "$1.00 of $1.00"],
+] as const) {
+  test(`the unattended ${key} budget stops outside calls and leaves scoped calls to their rules`, async (t) => {
+    const { start, call, emit, ctx, cards, entries, judged } = await budgetSession(
+      t,
+      { [key]: 1 },
+      key === "cost",
+    );
+    let now = 0;
+    t.mock.method(Date, "now", () => now);
+    await start();
+    switch (key) {
+      case "minutes":
+        now = 59999;
+        assert.equal(await call("search", { query: "before" }), undefined);
+        now++;
+        break;
+      case "calls":
+        assert.equal(await call("search", { query: "before" }), undefined);
+        break;
+      case "cost": {
+        const usage = { input: 1, cacheRead: 0, cacheWrite: 0, output: 1, cost: { total: 0.5 } };
+        Object.assign(ctx, {
+          model: {},
+          modelRegistry: {
+            complete: () => ({
+              stopReason: "stop",
+              content: [{ type: "text", text: allow }],
+              usage,
+            }),
+          },
+        });
+        assert.equal(await call("mcp__example", {}), undefined);
+        await emit("message_end", { message: { role: "assistant", usage } });
+        break;
+      }
+    }
+    const reason = `This run has used its budget: ${limit}. Calls that reach outside the workspace no longer run. Finish with what you have and say what was left undone.`;
+    for (const tool of ["mcp__example", "unknown"])
+      assert.deepEqual(await call(tool, {}), { block: true, reason });
+    assert.equal(entries().at(-1)?.rule, reason);
+    assert.deepEqual(cards, []);
+    assert.deepEqual(judged, []);
+    for (const tool of ["read", "notify", "commit", "done"])
+      assert.equal(await call(tool, {}), undefined);
+    assert.equal(await call("sql", { statement: "SELECT 1" }), undefined);
+    assert.equal((await call("sql", {}))?.reason, "Invalid SQL arguments");
+  });
+}
+
+test("delegations share one limit and the run reports its configured budget", async (t) => {
+  const budget = { minutes: 60, calls: 400, cost: 5, delegations: 2 };
+  const { start, call, status, emit, root } = await budgetSession(t, budget);
+  await start();
+  assert.equal(await call(host + "delegate_task", { task: "Help" }), undefined);
+  assert.equal(
+    await call(host + "t3_thread_launch", { projectId: "target", title: "Help", message: "Help" }),
+    undefined,
+  );
+  for (const tool of ["delegate_task", "t3_thread_launch"])
+    assert.equal(
+      (await call(host + tool, { projectId: "target" }))?.reason,
+      "This run has started as many delegated tasks as its budget allows: 2 of 2.",
+    );
+  assert.equal(await call("fetch", { url: "https://example.org" }), undefined);
+  assert.deepEqual(await status(), {
+    content: [
+      {
+        type: "text",
+        text: "\n[harness] run: 0 of 60 min, 0 turns | tokens: 0 in (0 cached), 0 out | cost: $0.00 of $5.00 | calls: 3 of 400 run, 2 not run | delegated: 2 of 2",
+      },
+    ],
+    structuredContent: undefined,
+  });
+  await emit("agent_settled");
+  const entry = JSON.parse(readFileSync(join(root, ".state/runs.log"), "utf8"));
+  assert.equal(entry.delegations, 2);
+  assert.deepEqual(entry.budget, budget);
+  assert.equal(entry.calls.blocked, 2);
+});
+
+test("the tenth budget block aborts even across turn breaks", async (t) => {
+  const { start, call, emit, ctx } = await budgetSession(t, { calls: 1 });
+  const abort = t.mock.method(ctx, "abort");
+  await start();
+  const fetch = () => call("fetch", { url: "short" });
+  const results = await Promise.all([fetch(), fetch()]);
+  assert.equal(results.filter((result) => result?.block).length, 1);
+  for (let i = 1; i < 9; i++) await call("mcp__example", {});
+  await emit("agent_start");
+  assert.equal(abort.mock.callCount(), 0);
+  assert.match(
+    (await call("mcp__example", {}))!.reason,
+    / This run was stopped because it went on after its budget was used\.$/,
+  );
+  assert.equal(abort.mock.callCount(), 1);
+});
+
+test("a start that never settled does not pass its record on to the next run", async (t) => {
+  const { start, call, emit } = await budgetSession(t, { calls: 1 });
+  const search = () => call("search", { query: "short" });
+  await emit("before_agent_start", { messageType: "custom" });
+  await start();
+  assert.equal(await search(), undefined);
+  assert.match((await search())!.reason, /1 of 1 calls/);
+});
+
+test("a request record that arrives late still brings the budget", async (t) => {
+  const { call, emit, root, ctx } = await budgetSession(t, { calls: 1 });
+  const search = () => call("search", { query: "short" });
+  const message = sentBy("parent") + "Task";
+  const branch: object[] = [];
+  Object.assign(ctx.sessionManager, {
+    getBranch: () => branch,
+    getEntries: () => [userEntry(0, "Earlier")],
+  });
+  process.env.T3CODE_THREAD_ID = "child";
+  await emit("before_agent_start", { prompt: message });
+  branch.push(userEntry(0, message));
+  assert.equal(await search(), undefined);
+  assert.equal(await search(), undefined);
+  await mkdir(join(root, ".state/requests"), { recursive: true });
+  await writeFile(
+    join(root, ".state/requests", sha256("child")),
+    JSON.stringify({
+      unattended: true,
+      from: "worker",
+      to: "worker",
+      threadId: "child",
+      askingThread: "parent",
+      at: Date.now(),
+      digest: sha256("Task"),
+    }),
+  );
+  assert.match((await search())!.reason, /2 of 1 calls/);
+});
+
+test("budget configuration is read once per run and applies only without the owner", async (t) => {
+  const { start, configure, call, emit, status, path } = await budgetSession(t, { calls: 1 });
+  await start();
+  await configure({ calls: 2 });
+  await call("read", {});
+  assert.match((await call("search", { query: "short" }))!.reason, /1 of 1 calls/);
+  await emit("agent_settled");
+  await start();
+  assert.match(JSON.stringify(await status()), /0 of 2 run/);
+  await emit("agent_settled");
+  await start("From the owner");
+  for (let i = 0; i < 3; i++) assert.equal(await call("search", { query: "short" }), undefined);
+  assert.doesNotMatch(JSON.stringify(await status()), / of /);
+  await emit("agent_settled");
+  await rm(path);
+  await start();
+  assert.doesNotMatch(JSON.stringify(await status()), / of /);
+  for (let i = 0; i < 3; i++) assert.equal(await call("search", { query: "short" }), undefined);
 });

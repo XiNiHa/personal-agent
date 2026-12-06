@@ -51,7 +51,7 @@ Each assistant is a directory in the workspace and a project in T3 Code. Its ses
 
 Everything else is off until you set it up:
 
-- **Judge model.** `gate.model` in `agent.yaml` names the model that assesses the calls the gate's rules do not settle. Without it, the session's own model does.
+- **Judge model.** `gate.model` in `agent.yaml` names the model that assesses the calls the gate's rules do not settle. Without it, the session's own model does. `gate.budget` limits a run that nobody attends: its minutes, tool calls, cost and delegations.
 - **Vault**, for secrets that need your authenticator code each time they are used: `harness/install/vault.sh`.
 - **Google Calendar.** Store an OAuth client as the persona's `google-oauth-client-id` and `google-oauth-client-secret` secrets, then run `node harness/tools/calendar-login.ts <persona>`. `calendar.backend` chooses between Google's Calendar MCP server (`mcp`, the default) and the Calendar API (`api`, read-only).
 - **Phones.** Declare a device under `devices`, and list the apps a persona may use on it. Your rules for an app go in `apps/<package>.md`.
@@ -64,6 +64,11 @@ An `agent.yaml` with these pieces looks like this:
 timezone: Europe/Paris
 gate:
   model: provider/model
+  budget:
+    minutes: 60
+    calls: 400
+    cost: 5
+    delegations: 8
 calendar:
   backend: api
 devices:

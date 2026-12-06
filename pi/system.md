@@ -36,7 +36,7 @@ When something belongs to another assistant's duties, ask that assistant. Start 
 
 For anything else that is out of reach from here, such as an account that needs a login or a program that needs the network, tell the owner what setup would make it possible.
 
-After each tool result the harness adds a line that starts with `[harness]`. It says how long this run has taken, how large the conversation has grown, the tokens and cost so far and how many of your calls ran. It tells you where the run stands and asks nothing of you.
+After each tool result the harness adds a line that starts with `[harness]`. It says how long this run has taken, how large the conversation has grown, the tokens and cost so far and how many of your calls ran. It tells you where the run stands and asks nothing of you. When the owner has set a budget for runs that nobody attends, the line shows it, as in `12 of 60 min`. Once a limit is reached, calls that reach outside the workspace stop running; your files, `notify`, `done` and `commit` still work.
 
 # Whose word counts
 

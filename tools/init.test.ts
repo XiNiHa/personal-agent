@@ -185,3 +185,18 @@ test("persona projects accept host ids and exclude the session's own project", a
   for (const project of ["", "a/b", "a\n", "with space", 7])
     assert.throws(() => parse(Config, { ...config, personas: { first: { project } } }, "fixture"));
 });
+
+test("gate budgets accept optional positive limits and reject invalid limits", () => {
+  const workspace = { timezone: "UTC" };
+  const config = (budget: object) => parse(Config, { ...workspace, gate: { budget } }, "fixture");
+  for (const budget of [{}, { cost: 0.25 }, { minutes: 60, calls: 400, cost: 5, delegations: 8 }])
+    assert.deepEqual(config(budget).gate?.budget, budget);
+  for (const budget of [
+    { minutes: 0 },
+    { cost: -1 },
+    { calls: 0.5 },
+    { delegations: 1.5 },
+    { other: 1 },
+  ])
+    assert.throws(() => config(budget));
+});
