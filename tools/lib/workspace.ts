@@ -93,7 +93,19 @@ export const Config = v.pipe(
     devices: v.optional(
       v.record(
         DeviceName,
-        v.nullable(v.strictObject({ id: v.optional(DeviceName), ask: v.optional(v.boolean()) })),
+        v.nullable(
+          v.pipe(
+            v.strictObject({
+              id: v.optional(DeviceName),
+              address: v.optional(v.pipe(v.string(), v.ipv4())),
+              ask: v.optional(v.boolean()),
+            }),
+            v.check(
+              (device) => !device.address || device.ask === true,
+              "A device address requires ask: true",
+            ),
+          ),
+        ),
       ),
     ),
     calendar: v.optional(
@@ -158,6 +170,7 @@ export function personaDevices(config: WorkspaceConfig, persona: string) {
     Object.entries(config.personas?.[persona]?.devices ?? {}).map(([name, grant]) => [
       name,
       {
+        ...config.devices?.[name],
         id: config.devices?.[name]?.id ?? name,
         apps: grant.apps,
         ask: config.devices?.[name]?.ask === true,

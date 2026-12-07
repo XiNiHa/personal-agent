@@ -9,7 +9,7 @@ import { basename, dirname, join } from "node:path";
 import { workspaceConfig, personaDevices } from "../../tools/lib/workspace.ts";
 import { concealed, decide, hostTool } from "./allowlist.ts";
 import { browserSession } from "../browser-gate.ts";
-import { capture } from "./capture.ts";
+import { capture, replacement } from "./capture.ts";
 import { claimant, record, type Call, type Claim } from "./decider.ts";
 import { families } from "./families.ts";
 import calendar, { calendarDecision } from "../google-calendar.ts";
@@ -44,6 +44,7 @@ type Outcome = {
   decision: "blocked" | "allowed" | "approved";
   rule: string;
   argsHash: string;
+  executedArgsHash?: string;
   auditRule?: string;
   reviewed?: Rule[4];
   rationale?: string;
@@ -298,7 +299,8 @@ export default function gate(
   });
 
   // The session, the turn and the call are taken before the handler first yields, and nothing
-  // later reads the host's event again.
+  // later reads the host's event again. A prepared replacement is written to its original input
+  // object only when the audited call is let through.
   pi.on("tool_call", async (event, ctx) => {
     const current = session;
     const run = current.runs.current;
@@ -310,9 +312,12 @@ export default function gate(
     let budgetReason: string | undefined;
     let changed: Claim["changed"];
     let allowed: Claim["allowed"];
+    let executedInput: unknown;
+    let replace: (() => void) | undefined;
     try {
       const stale = harness.check();
-      const { json, input } = capture(event);
+      const { host, json, input } = capture(event);
+      executedInput = input;
       outcome.argsHash = createHash("sha256").update(json).digest("hex");
       const call: Call = { name, id, hostTool: hostTool(name), input, ctx };
       const refusal = precondition(turn, stale);
@@ -352,7 +357,20 @@ export default function gate(
             outcome.decision = "approved";
         }
       }
+      if (outcome.decision !== "blocked" && claim?.prepare) {
+        const prepared = await claim.prepare();
+        if (prepared && "block" in prepared) {
+          outcome.decision = "blocked";
+          outcome.rule = prepared.block;
+        } else if (prepared) {
+          const next = replacement(host, prepared);
+          replace = next.apply;
+          executedInput = next.input;
+          outcome.executedArgsHash = createHash("sha256").update(next.json).digest("hex");
+        }
+      }
     } catch (e) {
+      outcome.decision = "blocked";
       outcome.rule = e instanceof SkillError || e instanceof PhoneError ? e.message : failed;
     }
     recheck(outcome, current, turn, changed);
@@ -388,7 +406,8 @@ export default function gate(
       }
     }
     if (outcome.decision === "blocked") return { block: true, reason: blockedReason(outcome) };
-    allowed?.(id);
+    replace?.();
+    allowed?.(id, executedInput);
   });
 
   function precondition(turn: Turn, stale: boolean): Rule | undefined {
@@ -446,7 +465,7 @@ export default function gate(
     }
   }
 
-  function audit(tool: string, { decision, rule, auditRule, argsHash }: Outcome) {
+  function audit(tool: string, { decision, rule, auditRule, argsHash, executedArgsHash }: Outcome) {
     const entry = {
       at: new Date().toISOString(),
       thread: process.env.T3CODE_THREAD_ID,
@@ -454,6 +473,7 @@ export default function gate(
       decision,
       rule: auditRule && auditRule !== rule ? auditRule + ": " + rule : rule,
       argsHash,
+      executedArgsHash: decision === "blocked" ? undefined : executedArgsHash,
     };
     appendFileSync(log, JSON.stringify(entry) + "\n", { mode: 0o600 });
   }

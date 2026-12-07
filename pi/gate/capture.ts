@@ -1,3 +1,5 @@
+import { record } from "./decider.ts";
+
 // Whether a value is JSON data and nothing else, so that its JSON text says everything it holds.
 function plain(value: unknown): boolean {
   switch (typeof value) {
@@ -35,8 +37,27 @@ export function capture(event: { input: unknown }) {
     const host = event.input;
     if (!plain(host)) throw new Error("Not JSON data");
     const json = JSON.stringify(host);
-    return { json, input: JSON.parse(json) as unknown };
+    return { host, json, input: JSON.parse(json) as unknown };
   } catch {
     throw new Error("The arguments cannot be taken as JSON data");
   }
+}
+
+export function replacement(host: unknown, prepared: { input: unknown }) {
+  const target = record(host);
+  const { json, input } = capture(prepared);
+  const descriptors = Object.getOwnPropertyDescriptors(record(input));
+  if (
+    !Object.isExtensible(target) ||
+    Object.values(Object.getOwnPropertyDescriptors(target)).some((field) => !field.configurable)
+  )
+    throw new Error("Tool input cannot be replaced");
+  return {
+    json,
+    input,
+    apply() {
+      for (const key of Object.getOwnPropertyNames(target)) delete target[key];
+      Object.defineProperties(target, descriptors);
+    },
+  };
 }

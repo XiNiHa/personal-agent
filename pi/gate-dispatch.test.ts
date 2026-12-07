@@ -8,7 +8,7 @@ import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { hostTool, staticTable } from "./gate/allowlist.ts";
 import { capture } from "./gate/capture.ts";
-import { claimant, record, type Call } from "./gate/decider.ts";
+import { claimant, record, type Call, type Claim } from "./gate/decider.ts";
 import { families } from "./gate/families.ts";
 import { confirmRequest, requestDecider } from "./requests.ts";
 import gate from "./gate/index.ts";
@@ -93,6 +93,7 @@ async function personaSession(
           clear() {},
           async cleanup() {},
           grantedOpen() {},
+          prepareOpen() {},
           ...phone(...args),
         }) as unknown as ReturnType<typeof phoneSession>),
   );
@@ -138,7 +139,13 @@ async function personaSession(
     await emit("before_agent_start", { prompt, ...options });
     return sections.run_origin;
   };
-  const entries = (): { tool: string; decision: string; rule: string; argsHash: string }[] =>
+  const entries = (): {
+    tool: string;
+    decision: string;
+    rule: string;
+    argsHash: string;
+    executedArgsHash?: string;
+  }[] =>
     readFileSync(join(root, ".state/gate.log"), "utf8")
       .trim()
       .split("\n")
@@ -284,6 +291,84 @@ test("a decider rules on the state the call arrived in", async (t) => {
   assert.equal(await status(), undefined);
 });
 
+test("prepared arguments reach the host and the claim with both hashes in the audit", async (t) => {
+  const { call, entries, cards } = await personaSession(t);
+  const input = { alias: "phone" };
+  const next = JSON.parse('{"__proto__":"value","deviceId":"serial"}');
+  let allowed: unknown;
+  t.mock.method(staticTable, "decide", (): Claim => ({
+    rule: ["ask", "Open"],
+    prepare: async () => {
+      assert.equal(cards.length, 1);
+      return { input: next };
+    },
+    allowed: (_id, args) => {
+      allowed = args;
+    },
+  }));
+  assert.equal(await call("example", input), undefined);
+  assert.deepEqual(input, next);
+  assert.deepEqual(allowed, next);
+  assert.equal(entries()[0]?.argsHash, sha256('{"alias":"phone"}'));
+  assert.equal(entries()[0]?.executedArgsHash, sha256(JSON.stringify(next)));
+});
+
+test("preparation can block or fail and is skipped for a blocked or declined call", async (t) => {
+  const { call, state, entries } = await personaSession(t);
+  let attempts = 0;
+  let rule: Claim["rule"] = ["block", "Blocked"];
+  let prepare: Claim["prepare"] = async () => {
+    attempts++;
+    return { block: "Unavailable" };
+  };
+  t.mock.method(staticTable, "decide", () => ({ rule, prepare }));
+  const input = { original: true };
+  const invoke = () => call("example", input);
+  assert.equal((await invoke())?.reason, "Blocked");
+  rule = ["ask", "Ask"];
+  state.approve = () => false;
+  assert.equal((await invoke())?.reason, "Owner declined this call.");
+  assert.equal(attempts, 0);
+  rule = ["allow", "Allow"];
+  assert.equal((await invoke())?.reason, "Unavailable");
+  assert.equal(attempts, 1);
+  prepare = async () => {
+    throw new Error("failed");
+  };
+  assert.equal((await invoke())?.reason, failed);
+  prepare = async () => ({ input: { bad: NaN } });
+  assert.equal((await invoke())?.reason, failed);
+  assert.deepEqual(input, { original: true });
+  assert.ok(entries().every((entry) => !("executedArgsHash" in entry)));
+});
+
+test("a turn stopped during preparation keeps the host's original arguments", async (t) => {
+  const { call, stopTurn, entries } = await personaSession(t);
+  const decide = staticTable.decide;
+  const waiting = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  t.mock.method(staticTable, "decide", (request: Call) =>
+    request.name === "example"
+      ? {
+          rule: ["allow", "Allow"],
+          prepare: async () => {
+            waiting.resolve();
+            await finish.promise;
+            return { input: { replacement: true } };
+          },
+        }
+      : decide(request),
+  );
+  const input = { original: true };
+  const pending = call("example", input);
+  await waiting.promise;
+  await stopTurn();
+  finish.resolve();
+  assert.equal((await pending)?.reason, stopped);
+  assert.deepEqual(input, { original: true });
+  assert.ok(!("executedArgsHash" in entries().at(-1)!));
+});
+
 test("the call is taken at entry: what is hashed is what is judged, shown and recorded", async (t) => {
   const events: string[] = [];
   const { invoke, entries, judged, cards } = await personaSession(t, () => grantingPhone(events));
@@ -413,7 +498,11 @@ test("the arguments are read back from their text and a record is the object tha
   assert.notEqual(taken.input, data);
   assert.equal(record(taken.input), taken.input);
   for (const value of ["text", 5, true, null, [1, "a"]])
-    assert.deepEqual(capture({ input: value }), { json: JSON.stringify(value), input: value });
+    assert.deepEqual(capture({ input: value }), {
+      host: value,
+      json: JSON.stringify(value),
+      input: value,
+    });
   assert.throws(() => capture({ input: [-0] }), /cannot be taken/);
   for (const value of [null, "text", 5, [], [{}]]) assert.throws(() => record(value));
 });

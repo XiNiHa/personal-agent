@@ -12,6 +12,7 @@ import { promisify } from "node:util";
 import * as v from "valibot";
 import { parse } from "../tools/lib/parse.ts";
 import { PackageName, type personaDevices } from "../tools/lib/workspace.ts";
+import { reachPhone } from "./phone-reach.ts";
 import { adbShell } from "./adb.ts";
 import { markPoint, maxPngBytes } from "./png-mark.ts";
 import { decide } from "./gate/allowlist.ts";
@@ -21,11 +22,22 @@ import type { judgeSession, Rule } from "./judge.ts";
 
 const keepAwakeCommand = "dumpsys power | grep mWakefulness=Awake >/dev/null && input keyevent 0";
 const word = v.pipe(v.string(), v.regex(/^[a-zA-Z0-9][\w.-]*$/));
+function serialAddress(id: string) {
+  const match = /^([a-zA-Z0-9][a-zA-Z0-9.-]{0,252}):([1-9]\d{0,4})$/.exec(id);
+  if (match && Number(match[2]) <= 65535) return match[1];
+}
+const deviceSerial = v.union([
+  word,
+  v.pipe(
+    v.string(),
+    v.check((id) => serialAddress(id) !== undefined),
+  ),
+]);
 const openResult = v.object({
   device: v.object({
     hostId: v.literal("local"),
     platform: v.literal("android"),
-    id: word,
+    id: deviceSerial,
     name: v.string(),
     booted: v.literal(true),
     physical: v.optional(v.boolean()),
@@ -37,7 +49,7 @@ const openResult = v.object({
       v.literal("--platform"),
       v.literal("android"),
       v.literal("--serial"),
-      word,
+      deviceSerial,
       v.literal("--config"),
       v.string(),
       v.literal("--session"),
@@ -73,7 +85,9 @@ export async function deviceBinding(raw: unknown, id: string, ask: boolean, home
   const dir = join(base, "targets", session);
   if (
     (device.physical === true) !== ask ||
-    (id !== device.name && id !== device.id) ||
+    (device.id.includes(":") || id.includes(":")
+      ? !ask || id !== device.id
+      : id !== device.name && id !== device.id) ||
     device.id !== targetArgs[3] ||
     session !== targetArgs[7] ||
     command !== join(dir, "agent-device") ||
@@ -369,6 +383,7 @@ export function phoneSession(
   bind = deviceBinding,
   temp = privateTemp,
   shell: (serial: string, command: string) => Promise<unknown> = adbShell,
+  reach = reachPhone,
 ) {
   async function run(target: Target, args: string[], takeOver = false) {
     try {
@@ -463,11 +478,22 @@ export function phoneSession(
     frame(await run(d.target, ["snapshot"]), app.package, false).text;
   const permits = new Map<string, { args: string; execute: () => Promise<Content[]> }>();
   const opens = new Map<string, string>();
-  const grantedIds = new Set([...grants.values()].map((grant) => grant.id));
+  function matchingGrants(id: string, byName = true) {
+    const configured = byName ? grants.get(id)?.address : undefined;
+    if (configured) return [...grants].filter(([, grant]) => grant.address === configured);
+    const address = serialAddress(id);
+    return [...grants].filter(
+      ([, grant]) => grant.id === id || (address !== undefined && grant.address === address),
+    );
+  }
+  function listedId(id: string, name: string) {
+    if (matchingGrants(id, false).length) return id;
+    if (!id.includes(":") && !name.includes(":") && matchingGrants(name, false).length) return name;
+  }
   const serials = new Map<string, string>();
   function grantedOpen(args: unknown) {
     if (!v.is(openArgs, args)) return;
-    return grantedIds.has(args.deviceId) ? args.deviceId : serials.get(args.deviceId);
+    return matchingGrants(args.deviceId).length ? args.deviceId : serials.get(args.deviceId);
   }
   function observeList(event: ToolResultEvent) {
     serials.clear();
@@ -475,17 +501,29 @@ export function phoneSession(
       if (event.isError) throw new PhoneError("Device list failed.");
       const raw = JSON.parse(event.content.find((part) => part.type === "text")?.text ?? "null");
       const list = parse(listResult, raw, "device list");
-      const visible = list.devices.filter(
-        (entry) =>
-          entry.hostId === "local" &&
-          entry.platform === "android" &&
-          (grantedIds.has(entry.name) || grantedIds.has(entry.id)),
-      );
-      for (const entry of visible)
-        if (entry.booted && grantedIds.has(entry.name)) serials.set(entry.id, entry.name);
+      const listedNames = new Set<string>();
+      const visible = list.devices.filter((entry) => {
+        if (entry.hostId !== "local" || entry.platform !== "android") return false;
+        const id = listedId(entry.id, entry.name);
+        if (!id) return false;
+        for (const [name] of matchingGrants(id, false)) listedNames.add(name);
+        if (entry.booted) serials.set(entry.id, id);
+        return true;
+      });
       const open = list.open.filter(
         (entry) => entry.hostId === "local" && visible.some((item) => item.id === entry.deviceId),
       );
+      for (const [name, grant] of grants) {
+        if (grant.address && !listedNames.has(name))
+          visible.push({
+            hostId: "local",
+            id: name,
+            platform: "android",
+            name,
+            booted: false,
+            physical: true,
+          });
+      }
       return { content: [text(JSON.stringify({ devices: visible, open }))], details: {} };
     } catch {
       return {
@@ -500,12 +538,12 @@ export function phoneSession(
     args: unknown,
     scheduled: boolean | (() => boolean) = false,
   ): Rule | undefined {
-    if (tool === "device_list" && grantedIds.size && v.is(listArgs, args))
+    if (tool === "device_list" && grants.size && v.is(listArgs, args))
       return ["allow", "List granted Android devices"];
     if (tool === "device_open") {
       const id = grantedOpen(args);
       if (id) {
-        const owned = [...grants].filter(([, g]) => g.id === id && g.ask);
+        const owned = matchingGrants(id).filter(([, g]) => g.ask);
         if (!owned.length) return ["allow", "Granted Android device"];
         if (typeof scheduled === "function" ? scheduled() : scheduled)
           return [
@@ -522,7 +560,7 @@ export function phoneSession(
     }
     if (tool === "device_close" && v.is(closeArgs, args) && args.shutdown === true) {
       if (
-        [...grants.values()].some((g) => g.ask && g.id === args.deviceId) ||
+        matchingGrants(serials.get(args.deviceId) ?? args.deviceId).some(([, g]) => g.ask) ||
         [...devices.values()].some((d) => d.target.physical && d.target.serial === args.deviceId)
       )
         return [
@@ -566,6 +604,20 @@ export function phoneSession(
   }
   return {
     hostDecision,
+    prepareOpen(args: unknown) {
+      if (!v.is(openArgs, args)) return;
+      const address = grants.get(args.deviceId)?.address;
+      if (!address) return;
+      return async () => {
+        const port = await reach(address);
+        if (port === undefined)
+          return {
+            block:
+              "The owner's phone did not answer at its address. Wireless debugging may be off. Tell the owner, and try again when they say it is on.",
+          };
+        return { input: { ...args, deviceId: address + ":" + port } };
+      };
+    },
     async keepAwake() {
       await Promise.all(
         [...new Set(devices.values())].map(async (d) => {
@@ -599,7 +651,8 @@ export function phoneSession(
           }
       }
       if (tool !== "device_open" || !id) return;
-      for (const [name, grant] of grants) if (grant.id === id) devices.delete(name);
+      const matched = matchingGrants(id, false);
+      for (const [name] of matched) devices.delete(name);
       try {
         const wrapper = parse(
           v.optional(v.object({ structuredContent: v.optional(v.unknown()) })),
@@ -610,10 +663,10 @@ export function phoneSession(
           wrapper?.structuredContent ??
           event.structuredContent ??
           JSON.parse(event.content.find((p) => p.type === "text")?.text ?? "null");
-        const ask = [...grants.values()].some((g) => g.id === id && g.ask);
+        const ask = matched.some(([, g]) => g.ask);
         const target = await bind(raw, id, ask);
         const bound = { target, last: Date.now() };
-        for (const [name, g] of grants) if (g.id === id && g.ask === ask) devices.set(name, bound);
+        for (const [name, g] of matched) if (g.ask === ask) devices.set(name, bound);
       } catch {
         // An invalid host result grants no device access.
       }
@@ -781,12 +834,12 @@ export function registerPhone(
       "Use an app on a phone the owner set up for you. Open the phone first with the host's `device_open`, giving its device id from the list below. Then start with `open` and one of that phone's apps. Every action answers with the screen as it is afterwards, one element per line; `press`, `longpress` and `fill` take the ref at the start of a line of the latest screen. To press several keys of one pad in a row, such as the digits of an amount, give `press` their refs in order as `refs` instead of `ref`. They are judged once and pressed without reading the screen in between, so a key that leaves the screen can only be the last. `url` hands a link to one of the apps. `read` shows the screen again and `screenshot` adds a picture of it. You see and touch only the listed apps and screens: from anywhere else, use `back` or `home`, or ask the owner. Press at `x` and `y` only for something the screen text does not list; take a `screenshot` first to find it. When your turn ends the tool lets go of the phone, and an emulator also turns off, so open the phone again in a later turn. If the host answers that there is no such device, call the host's `device_list`: an emulator that is already on is listed under another id, and you open that one.",
       ...([...grants.values()].some((g) => g.ask)
         ? [
-            "\nA phone marked as the owner's own is the one they carry. The host lists it only while the owner has it connected, so when it is missing, ask them to turn on wireless debugging. Every `device_open` of it asks the owner, and a scheduled run cannot open it. It has to be unlocked. On it `close` leaves the app running and goes to the home screen.",
+            "\nA phone marked as the owner's own is the one they carry. It answers only while wireless debugging is on, so when the host does not find it or it does not answer, ask the owner to turn on wireless debugging. Every `device_open` of it asks the owner, and a scheduled run cannot open it. It has to be unlocked. On it `close` leaves the app running and goes to the home screen.",
           ]
         : []),
       ...[...grants].map(
         ([name, grant]) =>
-          `- ${name} (device id ${grant.id}${grant.ask ? ", the owner's own phone" : ""}): ${grant.apps.join(", ")}`,
+          `- ${name} (device id ${grant.address ? name : grant.id}${grant.ask ? ", the owner's own phone" : ""}): ${grant.apps.join(", ")}`,
       ),
     ].join("\n"),
     parameters: {
@@ -882,7 +935,14 @@ export function deviceDecider(session: Holder): Decider {
           JSON.stringify(rule()) === JSON.stringify(ruled)
             ? undefined
             : "The devices changed while this call was being reviewed. Send the call again.",
-        allowed: hostTool === "device_open" ? (id) => session.phone?.opened(id, args) : undefined,
+        prepare:
+          hostTool === "device_open" && ruled?.[0] === "ask"
+            ? session.phone?.prepareOpen(args)
+            : undefined,
+        allowed:
+          hostTool === "device_open"
+            ? (id, executed) => session.phone?.opened(id, executed)
+            : undefined,
       };
     },
     observe: (result, { hostTool }) => session.phone?.observe(result, hostTool),

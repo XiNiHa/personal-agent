@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import type { ExtensionContext, ToolResultEvent } from "@earendil-works/pi-coding-agent";
 import { JudgeImageUnsupported, judgeSession } from "./judge.ts";
-import { DeviceInUse, deviceBinding, phoneSession } from "./phone.ts";
+import { deviceDecider, DeviceInUse, deviceBinding, phoneSession } from "./phone.ts";
 
 async function fixture(t: TestContext) {
   const root = await mkdtemp(join(tmpdir(), "phone-"));
@@ -82,6 +82,125 @@ test("only the expected Android session, paths and exact target flags bind", asy
     'const entry = "/other/node_modules/agent-device/bin/agent-device.mjs";',
   );
   await assert.rejects(deviceBinding(result, "handset", false, root));
+});
+
+test("address grants bind the approved serial and protect both forms of the owner's phone", async (t) => {
+  const { root, result } = await fixture(t);
+  const address = "192.0.2.10";
+  const grant = { id: "handset", address, ask: true, apps: ["com.example.chat"] };
+  const reached: string[] = [];
+  let port: number | undefined = 65535;
+  const session = phoneSession(
+    new Map([["work", grant]]),
+    root,
+    "worker",
+    judgeSession(async () => ""),
+    undefined,
+    (raw, id, ask) => deviceBinding(raw, id, ask, root),
+    undefined,
+    undefined,
+    async (configured) => {
+      reached.push(configured);
+      return port;
+    },
+  );
+  const connected = (id: string) => ({
+    ...result,
+    device: { ...result.device, physical: true, id },
+    agentDevice: { ...result.agentDevice, targetArgs: result.agentDevice.targetArgs.with(3, id) },
+  });
+  const id = address + ":65535";
+  const other = "192.0.2.11:65535";
+  const devices = [connected(id).device, connected(other).device];
+  const open = devices.map(({ hostId, id: deviceId }) => ({ hostId, deviceId }));
+  const list = await session.observe(
+    {
+      content: [{ type: "text", text: JSON.stringify({ devices, open }) }],
+    } as ToolResultEvent,
+    "device_list",
+  );
+  const listed = list?.content[0];
+  assert.ok(listed?.type === "text");
+  assert.deepEqual(JSON.parse(listed.text), { devices: [devices[0]], open: [open[0]] });
+  for (const [hostDevices, expected] of [
+    [
+      [],
+      [
+        {
+          hostId: "local",
+          id: "work",
+          platform: "android",
+          name: "work",
+          booted: false,
+          physical: true,
+        },
+      ],
+    ],
+    [[connected(grant.id).device], [connected(grant.id).device]],
+  ]) {
+    const filtered = await session.observe(
+      {
+        content: [{ type: "text", text: JSON.stringify({ devices: hostDevices, open: [] }) }],
+      } as ToolResultEvent,
+      "device_list",
+    );
+    const content = filtered?.content[0];
+    assert.ok(content?.type === "text");
+    assert.deepEqual(JSON.parse(content.text).devices, expected);
+  }
+  let scheduled = true;
+  const decider = deviceDecider({ phone: session, approver: { scheduled: () => scheduled } });
+  const claim = (deviceId: string) =>
+    decider.decide({
+      name: "mcp__t3-code__device_open",
+      hostTool: "device_open",
+      input: { hostId: "local", deviceId },
+      id: "call",
+      ctx: {} as ExtensionContext,
+    });
+  const unattended = await claim("work");
+  assert.equal(unattended.rule?.[0], "block");
+  assert.equal(unattended.prepare, undefined);
+  scheduled = false;
+  const serial = await claim(id);
+  assert.equal(serial.rule?.[0], "ask");
+  assert.equal(serial.prepare, undefined);
+  const named = await claim("work");
+  assert.equal(named.rule?.[0], "ask");
+  assert.deepEqual(reached, []);
+  const prepared = await named.prepare?.();
+  assert.ok(prepared && "input" in prepared);
+  assert.deepEqual(prepared.input, { hostId: "local", deviceId: id });
+  assert.deepEqual(reached, [address]);
+  port = undefined;
+  assert.deepEqual(await (await claim("work")).prepare?.(), {
+    block:
+      "The owner's phone did not answer at its address. Wireless debugging may be off. Tell the owner, and try again when they say it is on.",
+  });
+  for (const deviceId of [id, address + ":1", grant.id]) {
+    assert.equal(session.hostDecision("device_open", { deviceId })?.[0], "ask");
+    assert.equal(session.hostDecision("device_open", { deviceId }, true)?.[0], "block");
+    assert.equal(session.hostDecision("device_close", { deviceId, shutdown: true })?.[0], "block");
+  }
+  const observe = async (returned: string) => {
+    named.allowed?.("call", prepared.input);
+    await session.observe(
+      { toolCallId: "call", structuredContent: connected(returned) } as unknown as ToolResultEvent,
+      "device_open",
+    );
+    return (await session.decide({ device: "work", action: "close" }, {} as ExtensionContext))
+      .rule[0];
+  };
+  assert.equal(await observe(id), "allow");
+  assert.equal(await observe(address + ":1"), "block");
+  for (const invalid of [
+    other,
+    ...["0", "01", "65536", "1a", ""].map((invalidPort) => address + ":" + invalidPort),
+  ]) {
+    assert.equal(session.hostDecision("device_open", { deviceId: invalid }), undefined);
+    assert.equal(await observe(invalid), "block");
+    await assert.rejects(deviceBinding(connected(invalid), grant.id, true, root));
+  }
 });
 
 const png = Buffer.from(

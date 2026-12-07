@@ -32,9 +32,12 @@ export type Claim = {
   // Keeps the rule's text for the card's reason line and the audit entry.
   audited?: boolean;
   card?: (ask: (body: string) => Promise<boolean>) => Promise<boolean>;
+  // Runs once the call has been allowed or approved: the arguments to run it with instead, or why
+  // it is blocked after all.
+  prepare?: () => Promise<{ input: Args } | { block: string } | void>;
   // Asked just before the call is let through: why it has to be blocked after all.
   changed?: () => string | undefined;
-  allowed?: (id: string) => void;
+  allowed?: (id: string, input: unknown) => void;
 };
 
 // The first decider to claim a call settles it and no other runs, so what a decider throws
