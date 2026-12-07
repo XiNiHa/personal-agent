@@ -177,7 +177,7 @@ export default function gate(
         ctx.sessionManager.getSessionId(),
         persona,
         origin,
-        config?.gate?.budget,
+        root && !config ? "unreadable" : config?.gate?.budget,
         approver.unattended,
         persona ? config?.personas?.[persona]?.project : undefined,
       );
@@ -364,7 +364,8 @@ export default function gate(
       }
     }
     if (budgetReason && outcome.rule === budgetReason && run?.budgetBlocked()) {
-      outcome.rule += " This run was stopped because it went on after its budget was used.";
+      outcome.rule +=
+        " This run was stopped because it went on making calls that its budget does not cover.";
       ctx.abort();
     }
     try {

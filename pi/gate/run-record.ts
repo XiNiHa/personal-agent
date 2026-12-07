@@ -22,7 +22,7 @@ export function runRecord(
   session: string,
   persona: string | undefined,
   origin: Origin,
-  limits: Budget | undefined,
+  limits: Budget | "unreadable" | undefined,
   unattended: (ctx: ExtensionContext, origin: Origin) => boolean,
   project: string | undefined,
 ) {
@@ -44,7 +44,8 @@ export function runRecord(
   const minutes = () => Math.floor((Date.now() - started) / 60_000);
   const callsRun = () => counters.calls.allowed + counters.calls.approved;
   const totalCost = () => counters.cost + counters.judge.cost;
-  const configured = limits && Object.keys(limits).length ? limits : undefined;
+  const configured =
+    limits === "unreadable" || (limits && Object.keys(limits).length) ? limits : undefined;
   // A child can start before its request record is written, so only a yes is kept.
   let applies = false;
   const budgetFor = (ctx: ExtensionContext) =>
@@ -67,6 +68,8 @@ export function runRecord(
     budgetReason(name: string, delegation: boolean, ctx: ExtensionContext) {
       const budget = budgetFor(ctx);
       if (!budget || scoped.includes(name) || name === "sql") return;
+      if (budget === "unreadable")
+        return "The workspace's agent.yaml could not be read when this run started, so the run has no budget. Calls that reach outside the workspace do not run. Finish with what you have and say that the owner has to check agent.yaml.";
       let limit;
       const elapsed = minutes();
       if (budget.minutes && elapsed >= budget.minutes)
@@ -95,7 +98,8 @@ export function runRecord(
       return Math.round((Date.now() - started) / 1000);
     },
     status(ctx: ExtensionContext) {
-      const budget = budgetFor(ctx);
+      const known = budgetFor(ctx);
+      const budget = known === "unreadable" ? undefined : known;
       const { turns, input, cacheRead, cacheWrite, output, calls } = counters;
       const parts = [
         `\n[harness] run: ${against(minutes(), budget?.minutes)} min, ${count(turns)} turns`,

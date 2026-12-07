@@ -1858,7 +1858,7 @@ test("the tenth budget block aborts even across turn breaks", async (t) => {
   assert.equal(abort.mock.callCount(), 0);
   assert.match(
     (await call("mcp__example", {}))!.reason,
-    / This run was stopped because it went on after its budget was used\.$/,
+    / This run was stopped because it went on making calls that its budget does not cover\.$/,
   );
   assert.equal(abort.mock.callCount(), 1);
 });
@@ -1903,7 +1903,7 @@ test("a request record that arrives late still brings the budget", async (t) => 
 });
 
 test("budget configuration is read once per run and applies only without the owner", async (t) => {
-  const { start, configure, call, emit, status, path } = await budgetSession(t, { calls: 1 });
+  const { start, configure, call, emit, status } = await budgetSession(t, { calls: 1 });
   await start();
   await configure({ calls: 2 });
   await call("read", {});
@@ -1916,8 +1916,39 @@ test("budget configuration is read once per run and applies only without the own
   for (let i = 0; i < 3; i++) assert.equal(await call("search", { query: "short" }), undefined);
   assert.doesNotMatch(JSON.stringify(await status()), / of /);
   await emit("agent_settled");
-  await rm(path);
+});
+
+test("a run that nobody attends reaches nothing outside when agent.yaml could not be read", async (t) => {
+  const { start, call, emit, status, path, root, ctx } = await budgetSession(t, {});
+  const abort = t.mock.method(ctx, "abort");
+  const search = () => call("search", { query: "short" });
+  const reason =
+    "The workspace's agent.yaml could not be read when this run started, so the run has no budget. Calls that reach outside the workspace do not run. Finish with what you have and say that the owner has to check agent.yaml.";
   await start();
-  assert.doesNotMatch(JSON.stringify(await status()), / of /);
-  for (let i = 0; i < 3; i++) assert.equal(await call("search", { query: "short" }), undefined);
+  assert.equal(await search(), undefined);
+  await emit("agent_settled");
+  for (const broken of ["gate: [", undefined]) {
+    if (broken === undefined) await rm(path);
+    else await writeFile(path, broken);
+    await start("From the owner");
+    assert.equal(await search(), undefined);
+    await emit("agent_settled");
+    await start();
+    assert.deepEqual(await search(), { block: true, reason });
+    for (const tool of ["read", "notify", "commit", "done"])
+      assert.equal(await call(tool, {}), undefined);
+    assert.equal(await call("sql", { statement: "SELECT 1" }), undefined);
+    assert.doesNotMatch(JSON.stringify(await status()), / of /);
+    await emit("agent_settled");
+  }
+  const entries = readFileSync(join(root, ".state/runs.log"), "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line).budget);
+  assert.deepEqual(entries, [undefined, undefined, "unreadable", undefined, "unreadable"]);
+  await start();
+  for (let i = 0; i < 9; i++) await search();
+  assert.equal(abort.mock.callCount(), 0);
+  assert.match((await search())!.reason, /does not cover\.$/);
+  assert.equal(abort.mock.callCount(), 1);
 });
