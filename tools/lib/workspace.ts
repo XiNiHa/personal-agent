@@ -167,15 +167,19 @@ export function otherProjects(config: WorkspaceConfig, persona: string) {
 }
 export function personaDevices(config: WorkspaceConfig, persona: string) {
   return new Map(
-    Object.entries(config.personas?.[persona]?.devices ?? {}).map(([name, grant]) => [
-      name,
-      {
-        ...config.devices?.[name],
-        id: config.devices?.[name]?.id ?? name,
-        apps: grant.apps,
-        ask: config.devices?.[name]?.ask === true,
-      },
-    ]),
+    Object.entries(config.personas?.[persona]?.devices ?? {}).map(([name, grant]) => {
+      const device = config.devices?.[name];
+      return [
+        name,
+        {
+          ...device,
+          // A device reached by its address has a serial only if the owner gave one.
+          id: device?.address ? device.id : (device?.id ?? name),
+          apps: grant.apps,
+          ask: device?.ask === true,
+        },
+      ];
+    }),
   );
 }
 const Frontmatter = v.pipe(

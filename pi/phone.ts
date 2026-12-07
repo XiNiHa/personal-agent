@@ -408,12 +408,12 @@ export function phoneSession(
   const poking = new Set<string>();
   const shown = new Set<string>();
   const state = async (d: Bound): Promise<App> => {
-    const { package: pkg, activity } = parse(
-      appSchema,
-      await run(d.target, ["appstate"]),
-      "foreground app",
-    );
-    return { package: pkg, activity };
+    const front = await run(d.target, ["appstate"]);
+    if (!v.is(appSchema, front))
+      throw new PhoneError(
+        "The device does not say which app is in front. It may be locked, or the connection to it may be lost. If it stays that way, open it again with the host's `device_open`.",
+      );
+    return { package: front.package, activity: front.activity };
   };
   async function release(d: Bound, apps: string[]) {
     d.released = true;
@@ -477,7 +477,7 @@ export function phoneSession(
   const snapshotText = async (d: Bound, app: App) =>
     frame(await run(d.target, ["snapshot"]), app.package, false).text;
   const permits = new Map<string, { args: string; execute: () => Promise<Content[]> }>();
-  const opens = new Map<string, string>();
+  const opens = new Map<string, { id: string; approved: string[] }>();
   function matchingGrants(id: string, byName = true) {
     const configured = byName ? grants.get(id)?.address : undefined;
     if (configured) return [...grants].filter(([, grant]) => grant.address === configured);
@@ -494,6 +494,10 @@ export function phoneSession(
   function grantedOpen(args: unknown) {
     if (!v.is(openArgs, args)) return;
     return matchingGrants(args.deviceId).length ? args.deviceId : serials.get(args.deviceId);
+  }
+  function cardGrants(args: unknown) {
+    const id = grantedOpen(args);
+    return id === undefined ? undefined : matchingGrants(id).map(([name]) => name);
   }
   function observeList(event: ToolResultEvent) {
     serials.clear();
@@ -606,16 +610,17 @@ export function phoneSession(
     hostDecision,
     prepareOpen(args: unknown) {
       if (!v.is(openArgs, args)) return;
-      const address = grants.get(args.deviceId)?.address;
-      if (!address) return;
+      const grant = grants.get(args.deviceId);
+      if (!grant?.address) return;
+      const { address, id } = grant;
       return async () => {
-        const port = await reach(address);
-        if (port === undefined)
+        const serial = await reach(address, id);
+        if (serial === undefined)
           return {
             block:
-              "The owner's phone did not answer at its address. Wireless debugging may be off. Tell the owner, and try again when they say it is on.",
+              "The owner's phone could not be reached. Wireless debugging may be off. Tell the owner, and try again when they say it is on.",
           };
-        return { input: { ...args, deviceId: address + ":" + port } };
+        return { input: { ...args, deviceId: serial } };
       };
     },
     async keepAwake() {
@@ -634,12 +639,15 @@ export function phoneSession(
         }),
       );
     },
-    opened(id: string, args: unknown) {
-      const grant = grantedOpen(args);
-      if (grant) opens.set(id, grant);
+    cardGrants,
+    // The id the call ran with can belong to more grants than the owner's card showed, and
+    // those stay closed.
+    opened(call: string, args: unknown, approved = cardGrants(args) ?? []) {
+      const id = grantedOpen(args);
+      if (id) opens.set(call, { id, approved });
     },
     async observe(event: ToolResultEvent, tool: string) {
-      const id = opens.get(event.toolCallId);
+      const { id, approved } = opens.get(event.toolCallId) ?? {};
       opens.delete(event.toolCallId);
       if (tool === "device_list") return observeList(event);
       if (event.isError) return;
@@ -651,7 +659,7 @@ export function phoneSession(
           }
       }
       if (tool !== "device_open" || !id) return;
-      const matched = matchingGrants(id, false);
+      const matched = matchingGrants(id, false).filter(([name]) => approved?.includes(name));
       for (const [name] of matched) devices.delete(name);
       try {
         const wrapper = parse(
@@ -692,7 +700,13 @@ export function phoneSession(
       const a = parse(request, raw, "phone action");
       const d = devices.get(a.device),
         grant = grants.get(a.device);
-      if (!d || d.detached || !grant) return { rule: ["block", "Open the granted device first."] };
+      if (!d || d.detached || !grant)
+        return {
+          rule: [
+            "block",
+            `This device is not open. Call the host's \`device_open\` with deviceId "${grant?.address ? a.device : (grant?.id ?? a.device)}" and repeat this action. If the host does not know that id, its \`device_list\` shows the one to use. A tool that is in your tool list needs no search.`,
+          ],
+        };
       if ("app" in a && !grant.apps.includes(a.app))
         return { rule: ["block", "Choose a listed app."] };
       d.last = Date.now();
@@ -927,12 +941,16 @@ export function deviceDecider(session: Holder): Decider {
       // The session gets its phone while it starts, so the phone is looked up each time.
       const rule = () =>
         session.phone?.hostDecision(hostTool, args, scheduled) ?? decide(name, args);
+      const grants = () => session.phone?.cardGrants(args);
+      const decided = () => JSON.stringify([rule(), grants()]);
       const ruled = rule();
+      const approved = grants();
+      const settled = JSON.stringify([ruled, approved]);
       return {
         rule: ruled,
         // The device list and the bindings can change while a call is reviewed.
         changed: () =>
-          JSON.stringify(rule()) === JSON.stringify(ruled)
+          decided() === settled
             ? undefined
             : "The devices changed while this call was being reviewed. Send the call again.",
         prepare:
@@ -941,7 +959,7 @@ export function deviceDecider(session: Holder): Decider {
             : undefined,
         allowed:
           hostTool === "device_open"
-            ? (id, executed) => session.phone?.opened(id, executed)
+            ? (id, executed) => session.phone?.opened(id, executed, approved)
             : undefined,
       };
     },

@@ -1088,6 +1088,8 @@ test("only a persona with a device grant activates phone and auto-allows its hos
           { toolName: "mcp__t3-code__device_open", toolCallId: "call", structuredContent },
           ctx,
         );
+      const closed =
+        'This device is not open. Call the host\'s `device_open` with deviceId "handset" and repeat this action. If the host does not know that id, its `device_list` shows the one to use. A tool that is in your tool list needs no search.';
       const read = () =>
         handlers.get("tool_call")!(
           { toolName: "phone", toolCallId: "read", input: { device: "handset", action: "read" } },
@@ -1146,7 +1148,7 @@ test("only a persona with a device grant activates phone and auto-allows its hos
       }
       assert.equal(await invoke("device_open", serial), undefined);
       await observe({ ...result, device: { ...device, name: "other" } });
-      assert.deepEqual(await read(), { block: true, reason: "Open the granted device first." });
+      assert.deepEqual(await read(), { block: true, reason: closed });
       assert.equal(await invoke("device_open", serial), undefined);
       await observe(result);
       assert.deepEqual(await read(), {
@@ -1159,7 +1161,7 @@ test("only a persona with a device grant activates phone and auto-allows its hos
       );
       assert.equal(await invoke("device_open", { deviceId: "handset" }), undefined);
       await observe({});
-      assert.deepEqual(await read(), { block: true, reason: "Open the granted device first." });
+      assert.deepEqual(await read(), { block: true, reason: closed });
       assert.equal(await invoke("device_open", { deviceId: "handset" }), undefined);
       await observe(result);
       const close = () => invoke("device_close", { deviceId: "serial", shutdown: true });
@@ -1167,7 +1169,7 @@ test("only a persona with a device grant activates phone and auto-allows its hos
       const idleCtx = { ...ctx, isIdle: () => true, hasPendingMessages: () => false };
       await handlers.get("session_start")!({}, idleCtx);
       assert.equal(closeAttempts, 1);
-      assert.deepEqual(await read(), { block: true, reason: "Open the granted device first." });
+      assert.deepEqual(await read(), { block: true, reason: closed });
       assert.equal((await close())?.block, true);
 
       await writeFile(join(root, "agent.yaml"), "[");

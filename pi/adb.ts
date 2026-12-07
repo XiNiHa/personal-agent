@@ -68,6 +68,15 @@ export async function adbConnect(target: string, port = 5037) {
   return answer === "connected to " + target || answer === "already connected to " + target;
 }
 
+export async function adbAttached(port = 5037) {
+  const listing = await converse(port, 5000, ["host:devices"], ({ message }) => message());
+  return listing
+    .split("\n")
+    .map((line) => line.split("\t"))
+    .filter((fields) => fields.length === 2 && fields[1] === "device")
+    .map(([serial]) => serial);
+}
+
 export async function adbDisconnect(target: string, port = 5037) {
   await converse(port, 5000, ["host:disconnect:" + target], ({ message }) => message());
 }

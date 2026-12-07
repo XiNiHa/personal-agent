@@ -12,6 +12,7 @@ import { browserSession } from "../browser-gate.ts";
 import { capture, replacement } from "./capture.ts";
 import { claimant, record, type Call, type Claim } from "./decider.ts";
 import { families } from "./families.ts";
+import { loadedHint } from "./loaded-tools.ts";
 import calendar, { calendarDecision } from "../google-calendar.ts";
 import { harnessVersion, versionCheck } from "./harness-version.ts";
 import { idlePolling } from "./idle-polling.ts";
@@ -243,10 +244,16 @@ export default function gate(
     } catch {
       return patch;
     }
+    const hint =
+      event.toolName === "tool_search" ? loadedHint(event, pi.getActiveTools()) : undefined;
     return {
       structuredContent: patch?.content ? undefined : event.structuredContent,
       ...patch,
-      content: [...(patch?.content ?? event.content), { type: "text", text: status }],
+      content: [
+        ...(patch?.content ?? event.content),
+        ...(hint ? [{ type: "text" as const, text: hint }] : []),
+        { type: "text", text: status },
+      ],
     };
   });
   const dir = dirname(import.meta.dirname);

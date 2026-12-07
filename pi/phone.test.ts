@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import type { ExtensionContext, ToolResultEvent } from "@earendil-works/pi-coding-agent";
 import { JudgeImageUnsupported, judgeSession } from "./judge.ts";
-import { deviceDecider, DeviceInUse, deviceBinding, phoneSession } from "./phone.ts";
+import { deviceDecider, DeviceInUse, deviceBinding, phoneSession, PhoneError } from "./phone.ts";
 
 async function fixture(t: TestContext) {
   const root = await mkdtemp(join(tmpdir(), "phone-"));
@@ -84,12 +84,36 @@ test("only the expected Android session, paths and exact target flags bind", asy
   await assert.rejects(deviceBinding(result, "handset", false, root));
 });
 
+test("an action on a device that is not open names the id to open it with", async (t) => {
+  const { root } = await fixture(t);
+  const apps = ["com.example.chat"];
+  const session = phoneSession(
+    new Map([
+      ["spare", { id: "spare-avd", ask: false, apps }],
+      ["work", { id: "serial", address: "192.0.2.10", ask: true, apps }],
+    ]),
+    root,
+    "worker",
+    judgeSession(async () => ""),
+  );
+  for (const [device, id] of [
+    ["spare", "spare-avd"],
+    ["work", "work"],
+  ]) {
+    const { rule } = await session.decide({ device, action: "read" }, {} as ExtensionContext);
+    assert.deepEqual(rule, [
+      "block",
+      `This device is not open. Call the host's \`device_open\` with deviceId "${id}" and repeat this action. If the host does not know that id, its \`device_list\` shows the one to use. A tool that is in your tool list needs no search.`,
+    ]);
+  }
+});
+
 test("address grants bind the approved serial and protect both forms of the owner's phone", async (t) => {
   const { root, result } = await fixture(t);
   const address = "192.0.2.10";
   const grant = { id: "handset", address, ask: true, apps: ["com.example.chat"] };
-  const reached: string[] = [];
-  let port: number | undefined = 65535;
+  const reached: (string | undefined)[][] = [];
+  let serial: string | undefined = address + ":65535";
   const session = phoneSession(
     new Map([["work", grant]]),
     root,
@@ -99,9 +123,9 @@ test("address grants bind the approved serial and protect both forms of the owne
     (raw, id, ask) => deviceBinding(raw, id, ask, root),
     undefined,
     undefined,
-    async (configured) => {
-      reached.push(configured);
-      return port;
+    async (configured, known) => {
+      reached.push([configured, known]);
+      return serial;
     },
   );
   const connected = (id: string) => ({
@@ -162,20 +186,24 @@ test("address grants bind the approved serial and protect both forms of the owne
   assert.equal(unattended.rule?.[0], "block");
   assert.equal(unattended.prepare, undefined);
   scheduled = false;
-  const serial = await claim(id);
-  assert.equal(serial.rule?.[0], "ask");
-  assert.equal(serial.prepare, undefined);
+  const direct = await claim(id);
+  assert.equal(direct.rule?.[0], "ask");
+  assert.equal(direct.prepare, undefined);
   const named = await claim("work");
   assert.equal(named.rule?.[0], "ask");
   assert.deepEqual(reached, []);
   const prepared = await named.prepare?.();
   assert.ok(prepared && "input" in prepared);
   assert.deepEqual(prepared.input, { hostId: "local", deviceId: id });
-  assert.deepEqual(reached, [address]);
-  port = undefined;
+  assert.deepEqual(reached, [[address, grant.id]]);
+  serial = grant.id;
+  assert.deepEqual(await (await claim("work")).prepare?.(), {
+    input: { hostId: "local", deviceId: grant.id },
+  });
+  serial = undefined;
   assert.deepEqual(await (await claim("work")).prepare?.(), {
     block:
-      "The owner's phone did not answer at its address. Wireless debugging may be off. Tell the owner, and try again when they say it is on.",
+      "The owner's phone could not be reached. Wireless debugging may be off. Tell the owner, and try again when they say it is on.",
   });
   for (const deviceId of [id, address + ":1", grant.id]) {
     assert.equal(session.hostDecision("device_open", { deviceId })?.[0], "ask");
@@ -201,6 +229,141 @@ test("address grants bind the approved serial and protect both forms of the owne
     assert.equal(await observe(invalid), "block");
     await assert.rejects(deviceBinding(connected(invalid), grant.id, true, root));
   }
+});
+
+test("a phone opened under its other serial binds only the grants the owner's card showed", async (t) => {
+  const { root, result } = await fixture(t);
+  const grants = new Map([
+    ["work", { id: "serial", address: "192.0.2.10", ask: true, apps: ["com.example.chat"] }],
+    ["play", { id: "serial", address: "192.0.2.11", ask: true, apps: ["com.example.game"] }],
+  ]);
+  const session = phoneSession(
+    grants,
+    root,
+    "worker",
+    judgeSession(async () => ""),
+    undefined,
+    (raw, id, ask) => deviceBinding(raw, id, ask, root),
+    undefined,
+    undefined,
+    async () => "serial",
+  );
+  const claim = await deviceDecider({
+    phone: session,
+    approver: { scheduled: () => false },
+  }).decide({
+    name: "mcp__t3-code__device_open",
+    id: "call",
+    hostTool: "device_open",
+    input: { deviceId: "work" },
+    ctx: {} as ExtensionContext,
+  });
+  assert.equal(claim.rule?.[0], "ask");
+  assert.match(claim.rule?.[2] ?? "", /com\.example\.chat\.$/);
+  const prepared = await claim.prepare?.();
+  assert.deepEqual(prepared, { input: { deviceId: "serial" } });
+  claim.allowed?.("call", { deviceId: "serial" });
+  await session.observe(
+    {
+      toolCallId: "call",
+      structuredContent: {
+        ...result,
+        device: { ...result.device, physical: true, id: "serial" },
+        agentDevice: {
+          ...result.agentDevice,
+          targetArgs: result.agentDevice.targetArgs.with(3, "serial"),
+        },
+      },
+    } as unknown as ToolResultEvent,
+    "device_open",
+  );
+  const rule = async (device: string) =>
+    (await session.decide({ device, action: "close" }, {} as ExtensionContext)).rule[0];
+  assert.equal(await rule("work"), "allow");
+  assert.equal(await rule("play"), "block");
+});
+
+test("a phone with no configured serial is looked for at its address only", async (t) => {
+  const { root } = await fixture(t);
+  const known: unknown[] = [];
+  const session = phoneSession(
+    new Map([
+      ["work", { id: undefined, address: "192.0.2.10", ask: true, apps: ["com.example.chat"] }],
+    ]),
+    root,
+    "worker",
+    judgeSession(async () => ""),
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    async (...asked) => {
+      known.push(asked);
+      return "192.0.2.10:40000";
+    },
+  );
+  assert.deepEqual(await session.prepareOpen({ deviceId: "work" })?.(), {
+    input: { deviceId: "192.0.2.10:40000" },
+  });
+  assert.deepEqual(known, [["192.0.2.10", undefined]]);
+});
+
+test("an open is settled on the grants it stood for when it was decided", async (t) => {
+  const { root, result } = await fixture(t);
+  const address = "192.0.2.10";
+  const apps = ["com.example.chat"];
+  const session = phoneSession(
+    new Map([
+      ["work", { id: "handset", address, ask: true, apps }],
+      ["spare", { id: "work", address, ask: true, apps }],
+    ]),
+    root,
+    "worker",
+    judgeSession(async () => ""),
+    undefined,
+    (raw, id, ask) => deviceBinding(raw, id, ask, root),
+  );
+  const device = (name: string) => ({ ...result.device, physical: true, id: "serial", name });
+  const list = (name: string) =>
+    session.observe(
+      {
+        content: [{ type: "text", text: JSON.stringify({ devices: [device(name)], open: [] }) }],
+      } as ToolResultEvent,
+      "device_list",
+    );
+  await list("handset");
+  const claim = await deviceDecider({
+    phone: session,
+    approver: { scheduled: () => false },
+  }).decide({
+    name: "mcp__t3-code__device_open",
+    id: "call",
+    hostTool: "device_open",
+    input: { deviceId: "serial" },
+    ctx: {} as ExtensionContext,
+  });
+  assert.equal(claim.rule?.[0], "ask");
+  assert.equal(claim.changed?.(), undefined);
+  await list("work");
+  assert.match(claim.changed?.() ?? "", /devices changed/);
+  claim.allowed?.("call", { deviceId: "serial" });
+  await session.observe(
+    {
+      toolCallId: "call",
+      structuredContent: {
+        ...result,
+        device: device("work"),
+        agentDevice: {
+          ...result.agentDevice,
+          targetArgs: result.agentDevice.targetArgs.with(3, "serial"),
+        },
+      },
+    } as unknown as ToolResultEvent,
+    "device_open",
+  );
+  const rule = async (name: string) =>
+    (await session.decide({ device: name, action: "close" }, {} as ExtensionContext)).rule[0];
+  assert.equal(await rule("spare"), "block");
 });
 
 const png = Buffer.from(
@@ -494,6 +657,13 @@ test("phone decisions, filtered frames, one-call permissions and shutdown", asyn
     arguments: { action: "url", ...link },
   });
   assert.deepEqual(input.rules, { app: "apps", persona_app: "personas/worker/apps" });
+  const shown = front;
+  front = { platform: "android" } as typeof front;
+  await assert.rejects(
+    decide("read"),
+    (error) => error instanceof PhoneError && /which app is in front/.test(error.message),
+  );
+  front = shown;
   const held = await decide("read");
   held.approve!("once");
   front = { ...front, package: other, activity: other + ".Private" };

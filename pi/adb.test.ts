@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import { createServer } from "node:net";
 import { test } from "node:test";
-import { adbConnect, adbDisconnect, adbShell } from "./adb.ts";
+import { adbAttached, adbConnect, adbDisconnect, adbShell } from "./adb.ts";
 
 test("ADB exchanges framed requests and handles fragmented replies", async (t) => {
   for (const [transport, shell, expected] of [
@@ -68,6 +68,8 @@ test("ADB attaches and drops a device by its address", async (t) => {
     "connected to 192.0.2.11:40000",
     "connected to ",
     "disconnected 192.0.2.10:40000",
+    "192.0.2.10:40000\tdevice\nserial-1\toffline\nserial-2\tdevice\nserial-3\tdevice\toffline\ndevice\n",
+    "",
   ];
   const server = createServer((socket) =>
     socket.once("data", (chunk) => {
@@ -87,8 +89,11 @@ test("ADB attaches and drops a device by its address", async (t) => {
   for (let refused = 0; refused < 3; refused++)
     assert.equal(await adbConnect(target, address.port), false);
   await adbDisconnect(target, address.port);
+  assert.deepEqual(await adbAttached(address.port), ["192.0.2.10:40000", "serial-2"]);
+  assert.deepEqual(await adbAttached(address.port), []);
   assert.deepEqual(requests, [
     ...Array(5).fill("001dhost:connect:192.0.2.10:40000"),
     "0020host:disconnect:192.0.2.10:40000",
+    ...Array(2).fill("000chost:devices"),
   ]);
 });

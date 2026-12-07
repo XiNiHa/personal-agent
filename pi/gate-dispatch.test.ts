@@ -65,6 +65,7 @@ async function personaSession(
     verdict: (tool: string): string | Promise<string> => (tool === "mcp__held" ? deny : allow),
     approve: (_card: string): boolean | Promise<boolean> => true,
     branchReads: 0,
+    active: [] as string[],
   };
   gate(
     {
@@ -72,7 +73,7 @@ async function personaSession(
         tools.set(tool.name, tool);
       },
       getAllTools: () => [],
-      getActiveTools: () => [],
+      getActiveTools: () => state.active,
       setActiveTools() {},
       on(event: string, handler: never) {
         handlers.set(event, handler);
@@ -93,6 +94,7 @@ async function personaSession(
           clear() {},
           async cleanup() {},
           grantedOpen() {},
+          cardGrants() {},
           prepareOpen() {},
           ...phone(...args),
         }) as unknown as ReturnType<typeof phoneSession>),
@@ -1657,6 +1659,64 @@ test("the status line follows the device decider's filtered result", async (t) =
       structuredContent: undefined,
     },
   );
+});
+
+const hint = (...names: string[]) => [
+  `\nAlready loaded, so the search left them out: ${names.join(", ")}. If one of them is the tool you were looking for, call it directly.`,
+];
+
+test("a search that left out loaded tools names them, and only those the query asked for", async (t) => {
+  const { emit, state } = await personaSession(t);
+  await emit("before_agent_start");
+  state.active = [
+    "read",
+    "phone",
+    "tool_search",
+    "mcp__t3_code__device_open",
+    host + "device_open",
+    host + "device_list",
+    host + "html_render",
+  ];
+  const search = async (query: unknown, loaded: string[] = []) => {
+    const content = [{ type: "text", text: "No matching tools found." }];
+    const result = await emit("tool_result", {
+      toolName: "tool_search",
+      input: { query },
+      content,
+      details: { loaded },
+    });
+    return (result as unknown as { content: { text: string }[] }).content
+      .slice(1, -1)
+      .map((part) => part.text);
+  };
+  assert.deepEqual(await search("device_open"), hint(host + "device_open"));
+  assert.deepEqual(
+    await search(host + "device_open emulator DEVICE_LIST agent-life owner show panel"),
+    hint(host + "device_open", host + "device_list"),
+  );
+  assert.deepEqual(await search("open the phone"), hint("phone"));
+  assert.deepEqual(await search("search for device_open"), hint(host + "device_open"));
+  assert.deepEqual(await search("mcp__t3_code__device_open"), hint(host + "device_open"));
+  assert.deepEqual(await search("device_open device_list", [host + "device_list"]), [
+    ...hint(host + "device_open"),
+  ]);
+  assert.deepEqual(await search("device_open", [host + "device_open"]), []);
+  state.active = ["mcp__t3_code__device_open", host + "device_list"];
+  assert.deepEqual(
+    await search(host + "device_open emulator device_list agent-life owner show panel"),
+    hint("mcp__t3_code__device_open", host + "device_list"),
+  );
+  for (const query of ["open read list", "t3-code t3_code", "calendar events", "", 5])
+    assert.deepEqual(await search(query), []);
+  for (const result of [
+    { toolName: "read", details: { loaded: [] } },
+    { toolName: "tool_search", details: { loaded: [] }, isError: true },
+    { toolName: "tool_search" },
+  ])
+    assert.deepEqual(
+      await emit("tool_result", { ...result, input: { query: "device_open" }, content: [] }),
+      { content: [emptyStatus], structuredContent: undefined },
+    );
 });
 
 test("a compaction while a run is prepared is charged to that run, and an idle one to none", async (t) => {

@@ -1,5 +1,5 @@
 import { connect, isIPv4, type Socket } from "node:net";
-import { adbConnect, adbDisconnect } from "./adb.ts";
+import { adbAttached, adbConnect, adbDisconnect } from "./adb.ts";
 
 // Android takes the wireless debugging port from its ephemeral range each time it is switched on.
 const ephemeral = { from: 32768, to: 60999 };
@@ -93,16 +93,20 @@ export async function debugPort(
   }
 }
 
+const steps = { attached: adbAttached, find: debugPort, attach: adbConnect, detach: adbDisconnect };
+
 export async function reachPhone(
   address: string,
-  find = debugPort,
-  attach = adbConnect,
-  detach = adbDisconnect,
+  known?: string,
+  { attached, find, attach, detach } = steps,
 ) {
+  // On the owner's own network adb finds the phone by itself, under the serial the owner configured.
+  if (known !== undefined && (await attached().catch(() => [] as string[])).includes(known))
+    return known;
   const port = await find(address).catch(() => undefined);
   if (port === undefined) return;
   const target = address + ":" + port;
-  if (await attach(target).catch(() => false)) return port;
+  if (await attach(target).catch(() => false)) return target;
   // A failed attempt stays in the server's device list as an offline entry.
   await detach(target).catch(() => {});
 }

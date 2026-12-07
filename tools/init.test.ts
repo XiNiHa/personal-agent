@@ -170,23 +170,24 @@ test("device grants validate identifiers, resolve defaults and require a defined
 
 test("device addresses require owner approval and exclude ports", () => {
   const personas = { worker: { devices: { handset: { apps: [] } } } };
-  const config = (address: string, ask?: boolean) =>
+  const config = (address: string, ask?: boolean, id?: string) =>
     parse(
       Config,
       {
         timezone: "UTC",
-        devices: { handset: { address, ask } },
+        devices: { handset: { address, ask, id } },
         personas,
       },
       "fixture",
     );
   for (const address of ["192.0.2.10", "100.64.0.7"])
-    assert.deepEqual(personaDevices(config(address, true), "worker").get("handset"), {
-      id: "handset",
-      ask: true,
-      address,
-      apps: [],
-    });
+    for (const id of [undefined, "handset", "serial"])
+      assert.deepEqual(personaDevices(config(address, true, id), "worker").get("handset"), {
+        id,
+        ask: true,
+        address,
+        apps: [],
+      });
   for (const ask of [undefined, false]) assert.throws(() => config("192.0.2.10", ask));
   for (const address of ["", "phone.example", "192.0.2.10:1234", "192.0.2.256", "2001:db8::1"])
     assert.throws(() => config(address, true));

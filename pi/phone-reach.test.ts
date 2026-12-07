@@ -173,23 +173,45 @@ test("a socket that cannot be opened ends the search and leaves none behind", as
   assert.equal(live(), 0);
 });
 
-test("reaching attaches adb to the found port and drops every attempt that did not attach", async () => {
+test("reaching prefers the serial adb already holds, then attaches the found port and drops a failed attempt", async () => {
   const calls: string[] = [];
-  const attach = (answer: boolean | Error) => async (target: string) => {
-    calls.push("attach " + target);
-    if (answer instanceof Error) throw answer;
-    return answer;
-  };
-  const detach = (fails: boolean) => async (target: string) => {
-    calls.push("detach " + target);
-    if (fails) throw new Error("ADB server is down");
-  };
   const target = "192.0.2.10:40000";
-  assert.equal(await reachPhone("192.0.2.10", find, attach(true), detach(false)), 40_000);
+  const steps = (
+    held: string[] | Error,
+    answer: boolean | Error,
+    fails = false,
+    found: () => Promise<number | undefined> = find,
+  ) => ({
+    attached: async () => {
+      calls.push("attached");
+      if (held instanceof Error) throw held;
+      return held;
+    },
+    find: found,
+    attach: async (serial: string) => {
+      calls.push("attach " + serial);
+      if (answer instanceof Error) throw answer;
+      return answer;
+    },
+    detach: async (serial: string) => {
+      calls.push("detach " + serial);
+      if (fails) throw new Error("ADB server is down");
+    },
+  });
+  assert.equal(
+    await reachPhone("192.0.2.10", "serial", steps(["other", "serial"], true)),
+    "serial",
+  );
+  assert.deepEqual(calls.splice(0), ["attached"]);
+  for (const held of [["other"], new Error("ADB server is down")]) {
+    assert.equal(await reachPhone("192.0.2.10", "serial", steps(held, true)), target);
+    assert.deepEqual(calls.splice(0), ["attached", "attach " + target]);
+  }
+  assert.equal(await reachPhone("192.0.2.10", undefined, steps([target], true)), target);
   assert.deepEqual(calls.splice(0), ["attach " + target]);
   for (const answer of [false, new Error("ADB timed out")])
     for (const fails of [false, true]) {
-      assert.equal(await reachPhone("192.0.2.10", find, attach(answer), detach(fails)), undefined);
+      assert.equal(await reachPhone("192.0.2.10", undefined, steps([], answer, fails)), undefined);
       assert.deepEqual(calls.splice(0), ["attach " + target, "detach " + target]);
     }
   for (const none of [
@@ -198,7 +220,10 @@ test("reaching attaches adb to the found port and drops every attempt that did n
       throw new Error("No socket");
     },
   ]) {
-    assert.equal(await reachPhone("192.0.2.10", none, attach(true), detach(false)), undefined);
+    assert.equal(
+      await reachPhone("192.0.2.10", undefined, steps([], true, false, none)),
+      undefined,
+    );
     assert.deepEqual(calls, []);
   }
 });
