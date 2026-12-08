@@ -66,13 +66,14 @@ async function personaSession(
     approve: (_card: string): boolean | Promise<boolean> => true,
     branchReads: 0,
     active: [] as string[],
+    registered: [] as string[],
   };
   gate(
     {
       registerTool(tool: ToolDefinition) {
         tools.set(tool.name, tool);
       },
-      getAllTools: () => [],
+      getAllTools: () => state.registered.map((name) => ({ name })),
       getActiveTools: () => state.active,
       setActiveTools() {},
       on(event: string, handler: never) {
@@ -1678,6 +1679,7 @@ test("a search that left out loaded tools names them, and only those the query a
     host + "device_list",
     host + "html_render",
   ];
+  state.registered = [...state.active, "mcp__t3_code__native"];
   const search = async (query: unknown, loaded: string[] = []) => {
     const content = [{ type: "text", text: "No matching tools found." }];
     const result = await emit("tool_result", {
@@ -1702,10 +1704,10 @@ test("a search that left out loaded tools names them, and only those the query a
     ...hint(host + "device_open"),
   ]);
   assert.deepEqual(await search("device_open", [host + "device_open"]), []);
-  state.active = ["mcp__t3_code__device_open", host + "device_list"];
+  state.active = ["mcp__t3_code__device_open", "mcp__t3_code__native", host + "device_list"];
   assert.deepEqual(
-    await search(host + "device_open emulator device_list agent-life owner show panel"),
-    hint("mcp__t3_code__device_open", host + "device_list"),
+    await search(host + "device_open emulator device_list native agent-life owner show panel"),
+    hint("mcp__t3_code__native", host + "device_list"),
   );
   for (const query of ["open read list", "t3-code t3_code", "calendar events", "", 5])
     assert.deepEqual(await search(query), []);
@@ -1718,6 +1720,57 @@ test("a search that left out loaded tools names them, and only those the query a
       await emit("tool_result", { ...result, input: { query: "device_open" }, content: [] }),
       { content: [emptyStatus], structuredContent: undefined },
     );
+});
+
+const declared = (name: string) => ({ name, description: "", parameters: {} });
+
+test("the model is shown neither a host alias nor its removal", async (t) => {
+  const { emit, state } = await personaSession(t);
+  const alias = "mcp__t3_code__";
+  state.registered = [
+    "read",
+    alias + "native",
+    ...["device_open", "x", "y"].flatMap((name) => [host + name, alias + name]),
+  ];
+  const prompt = { role: "system", content: "", sections: { preamble: "p" } };
+  const user = { role: "user", content: "hello" };
+  const loaded = { role: "system", content: "", toolsAdded: [declared(host + "device_open")] };
+  const native = {
+    role: "system",
+    content: "",
+    toolsAdded: [declared(alias + "native")],
+    toolsRemoved: [{ name: alias + "native" }],
+  };
+  const result = await emit("context_with_system", {
+    messages: [
+      {
+        ...prompt,
+        toolsAdded: [declared("read"), declared(alias + "device_open"), declared(alias + "x")],
+      },
+      user,
+      loaded,
+      { role: "system", content: "", toolsRemoved: [{ name: alias + "device_open" }] },
+      {
+        role: "system",
+        content: "",
+        toolsAdded: [declared(alias + "y")],
+        toolsRemoved: [{ name: alias + "x" }, { name: host + "x" }],
+      },
+      native,
+    ],
+  });
+  const { messages } = result as unknown as { messages: unknown[] };
+  assert.deepEqual(messages, [
+    { ...prompt, toolsAdded: [declared("read")] },
+    user,
+    loaded,
+    { role: "system", content: "" },
+    { role: "system", content: "", toolsRemoved: [{ name: host + "x" }] },
+    native,
+  ]);
+  assert.equal(messages[1], user);
+  assert.equal(messages[2], loaded);
+  assert.equal(messages[5], native);
 });
 
 test("a compaction while a run is prepared is charged to that run, and an idle one to none", async (t) => {

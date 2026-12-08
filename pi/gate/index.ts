@@ -16,6 +16,7 @@ import { loadedHint } from "./loaded-tools.ts";
 import calendar, { calendarDecision } from "../google-calendar.ts";
 import kis from "../kis.ts";
 import { harnessVersion, versionCheck } from "./harness-version.ts";
+import { hostAliases, withoutHostAliases } from "./host-aliases.ts";
 import { idlePolling } from "./idle-polling.ts";
 import { messageSource, startingMessage } from "../judge-input.ts";
 import { judgeSession, modelJudge, type Judge, type Rule } from "../judge.ts";
@@ -234,6 +235,10 @@ export default function gate(
     session.phone?.clear();
     breaker = turnBreaker();
   });
+  const aliases = () => hostAliases(pi.getAllTools().map((tool) => tool.name));
+  pi.on("context_with_system", (event) => ({
+    messages: withoutHostAliases(event.messages, aliases()),
+  }));
   pi.on("tool_result", async (event, ctx) => {
     const run = session.runs.current;
     const tool = { name: event.toolName, hostTool: hostTool(event.toolName) };
@@ -246,7 +251,9 @@ export default function gate(
       return patch;
     }
     const hint =
-      event.toolName === "tool_search" ? loadedHint(event, pi.getActiveTools()) : undefined;
+      event.toolName === "tool_search"
+        ? loadedHint(event, pi.getActiveTools(), aliases())
+        : undefined;
     return {
       structuredContent: patch?.content ? undefined : event.structuredContent,
       ...patch,
