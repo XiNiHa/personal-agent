@@ -54,6 +54,7 @@ Everything else is off until you set it up:
 - **Judge model.** `gate.model` in `agent.yaml` names the model that assesses the calls the gate's rules do not settle. Without it, the session's own model does. `gate.budget` limits a run that nobody attends: its minutes, tool calls, cost and delegations.
 - **Vault**, for secrets that need your authenticator code each time they are used: `harness/install/vault.sh`.
 - **Google Calendar.** Store an OAuth client as the persona's `google-oauth-client-id` and `google-oauth-client-secret` secrets, then run `node harness/tools/calendar-login.ts <persona>`. `calendar.backend` chooses between Google's Calendar MCP server (`mcp`, the default) and the Calendar API (`api`, read-only).
+- **Brokerage.** An assistant can read holdings, assets, filled orders and realised profit from Korea Investment & Securities accounts; it has no way to place an order. List account names under the persona's `kis.accounts`, and store each one's `kis-<name>-app-key`, `kis-<name>-app-secret` and `kis-<name>-account` (the eight-digit account number followed by the two-digit product code) as the persona's secrets.
 - **Phones.** Declare a device under `devices`, and list the apps a persona may use on it. Your rules for an app go in `apps/<package>.md`.
 - **Asking each other.** Put each persona's T3 Code project id under its name as `project`. An assistant can then ask another one and read its answer.
 - **Skills.** What you install under `.agents/skills` at the workspace root is available to every assistant and read-only to all of them.
@@ -84,6 +85,8 @@ personas:
       # Events on these calendars are read without asking you.
       read_without_asking:
         - primary
+    kis:
+      accounts: [main]
 secrets:
   recipients:
     - age1…

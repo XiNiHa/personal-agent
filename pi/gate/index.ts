@@ -14,6 +14,7 @@ import { claimant, record, type Call, type Claim } from "./decider.ts";
 import { families } from "./families.ts";
 import { loadedHint } from "./loaded-tools.ts";
 import calendar, { calendarDecision } from "../google-calendar.ts";
+import kis from "../kis.ts";
 import { harnessVersion, versionCheck } from "./harness-version.ts";
 import { idlePolling } from "./idle-polling.ts";
 import { messageSource, startingMessage } from "../judge-input.ts";
@@ -260,6 +261,7 @@ export default function gate(
   sandboxTools(pi, dir);
   trustedTools(pi, dir, root, undefined, (ctx) => session.approver.beginDue(ctx));
   calendar(pi);
+  kis(pi);
   pi.on("session_start", async (_event, ctx) => {
     polling.start(ctx, () => {
       void session.phone?.keepAwake();

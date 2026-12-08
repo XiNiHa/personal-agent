@@ -192,7 +192,7 @@ test("the deciders are asked in a fixed order and the static table takes what is
   );
   assert.deepEqual(
     list.map((decider) => decider.family),
-    ["skills", "browser", "calendar", "phone", "device", "requests", "table"],
+    ["skills", "browser", "calendar", "kis", "phone", "device", "requests", "table"],
   );
   for (const [name, family] of [
     ["save_skill", "skills"],
@@ -200,6 +200,7 @@ test("the deciders are asked in a fixed order and the static table takes what is
     [host + "preview_open", "browser"],
     ["mcp__t3_code__t3_preview_list", "browser"],
     ["calendar_list_events", "calendar"],
+    ["kis_assets", "kis"],
     ["phone", "phone"],
     [host + "device_list", "device"],
     [host + "device_open", "device"],

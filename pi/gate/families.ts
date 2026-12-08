@@ -2,6 +2,7 @@ import { staticTable } from "./allowlist.ts";
 import { browserDecider, type browserSession } from "../browser-gate.ts";
 import type { Decider } from "./decider.ts";
 import { calendarDecider } from "../google-calendar.ts";
+import { kisDecider } from "../kis.ts";
 import type { judgeSession } from "../judge.ts";
 import { deviceDecider, phoneDecider, type phoneSession } from "../phone.ts";
 import type { skillApprovals } from "../skill-tools.ts";
@@ -24,6 +25,7 @@ export function families(
     skills.decider(session.approver),
     browserDecider(session.browser),
     calendarDecider(root, persona),
+    kisDecider(root, persona),
     phoneDecider(session),
     deviceDecider(session),
     session.requests,

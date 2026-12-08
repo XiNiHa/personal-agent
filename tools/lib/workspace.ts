@@ -66,6 +66,7 @@ const AppEntry = v.pipe(
     );
   }),
 );
+export const KisAccount = v.pipe(v.string(), v.regex(/^[a-z0-9][a-z0-9-]*$/));
 const PersonaConfig = v.nullable(
   v.looseObject({
     project: v.optional(
@@ -76,6 +77,7 @@ const PersonaConfig = v.nullable(
       ),
     ),
     devices: v.optional(v.record(DeviceName, v.strictObject({ apps: v.array(AppEntry) }))),
+    kis: v.optional(v.strictObject({ accounts: v.array(KisAccount) })),
     calendar: v.optional(v.object({ read_without_asking: v.optional(v.array(v.string())) })),
   }),
 );
