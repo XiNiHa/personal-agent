@@ -112,9 +112,10 @@ export function markPoint(raw: unknown, x: number, y: number) {
       }
     }
   }
-  const radius = Math.min(30, Math.max(x, width - 1 - x, y, height - 1 - y));
-  const inner = Math.floor((radius * 23) / 30);
-  const outerBand = Math.floor((radius * 28) / 30);
+  // A thick ring close to the point hides the label of a small button, and the judge then guesses.
+  const radius = Math.min(72, Math.max(x, width - 1 - x, y, height - 1 - y));
+  const inner = Math.floor((radius * 66) / 72);
+  const outerBand = Math.floor((radius * 70) / 72);
   for (let py = Math.max(0, y - radius); py <= Math.min(height - 1, y + radius); py++) {
     for (let px = Math.max(0, x - radius); px <= Math.min(width - 1, x + radius); px++) {
       const distance = (px - x) ** 2 + (py - y) ** 2;

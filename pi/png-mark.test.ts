@@ -51,13 +51,41 @@ test("RGB and RGBA scanlines unfilter before the two opaque bands are drawn", ()
         const offset = y * stride + 1 + x * channels;
         const radius = Math.hypot(x - 32, y - 2);
         const expected =
-          radius < 23 || radius > 30
+          radius < 29 || radius > 32
             ? Array(channels).fill(x + y + 1)
-            : [255, radius < 28 ? 0 : 255, 255, 255].slice(0, channels);
+            : [255, radius < 31 ? 0 : 255, 255, 255].slice(0, channels);
         assert.deepEqual([...pixels.subarray(offset, offset + channels)], expected);
       }
     }
   }
+});
+
+test("a full-size ring leaves the 65 pixels around the point as they were", () => {
+  const size = 151,
+    header = Buffer.alloc(13),
+    row = Buffer.alloc(size * 3 + 1, 7);
+  header.writeUInt32BE(size);
+  header.writeUInt32BE(size, 4);
+  header.set([8, 2, 0, 0, 0], 8);
+  row[0] = 0;
+  const { png } = markPoint(
+    Buffer.concat([
+      Buffer.from("89504e470d0a1a0a", "hex"),
+      chunk("IHDR", header),
+      chunk("IDAT", deflateSync(Buffer.concat(Array<Buffer>(size).fill(row)))),
+      chunk("IEND", Buffer.alloc(0)),
+    ]),
+    75,
+    75,
+  );
+  const pixels = inflateSync(png.subarray(41, 41 + png.readUInt32BE(33)));
+  const at = (distance: number) => {
+    const offset = 75 * (size * 3 + 1) + 1 + (75 + distance) * 3;
+    return [...pixels.subarray(offset, offset + 3)];
+  };
+  for (const distance of [0, 65, 73]) assert.deepEqual(at(distance), [7, 7, 7]);
+  for (const distance of [66, 69]) assert.deepEqual(at(distance), [255, 0, 255]);
+  for (const distance of [70, 72]) assert.deepEqual(at(distance), [255, 255, 255]);
 });
 
 test("invalid points, unsupported formats, excessive dimensions and corrupt chunks fail", () => {
