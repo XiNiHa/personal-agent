@@ -1190,7 +1190,15 @@ test("a delegated task is recorded for its child, which the run origin identifie
   const observe = (event: object) =>
     emit("tool_result", { toolName: delegate, toolCallId: "id", content: [], ...event });
   const result = { taskId: "task", childThreadId: "child" };
-  assert.equal((await call(delegate, { task, target: { model: "other" } }))?.reason, noOwner);
+  for (const target of [
+    { model: "other" },
+    { model: "other", options: { thinking: "high" } },
+    { options: { thinking: "high", fastMode: true } },
+    { options: [{ id: "thinking", value: "high" }] },
+    { options: [] },
+    { options: {} },
+  ])
+    assert.equal((await call(delegate, { task, target }))?.reason, noOwner);
   await observe({ structuredContent: result });
   await assert.rejects(readdir(dir), { code: "ENOENT" });
   assert.equal(
@@ -1214,6 +1222,16 @@ test("a delegated task is recorded for its child, which the run origin identifie
     await assert.rejects(readdir(dir), { code: "ENOENT" });
     assert.equal(await call(delegate, { task, role: "research" }), undefined);
   }
+  const harder = "Think this through.";
+  const target = { options: { thinking: "high" } };
+  assert.equal(await call(delegate, { task: harder, target }), undefined);
+  assert.equal(entries().at(-1)?.rule, "Inherited delegation");
+  await observe({ structuredContent: { ...result, childThreadId: "harder" } });
+  assert.equal(
+    JSON.parse(readFileSync(join(dir, sha256("harder")), "utf8")).digest,
+    sha256(harder),
+  );
+  assert.equal(await call(delegate, { task }), undefined);
   await observe({ structuredContent: result });
   const item = JSON.parse(readFileSync(join(dir, sha256("child")), "utf8"));
   assert.deepEqual(item, {

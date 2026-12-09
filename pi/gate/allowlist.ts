@@ -39,7 +39,10 @@ const inherited = v.strictObject({
   timeoutMs: v.optional(v.number()),
   interactionMode: v.optional(v.string()),
   isolation: v.optional(v.literal("shared")),
-  target: v.optional(v.strictObject({})),
+  // A target that names a provider or a model could start the child outside this gate.
+  target: v.optional(
+    v.strictObject({ options: v.optional(v.strictObject({ thinking: v.string() })) }),
+  ),
 });
 
 export function hostTool(name: string) {
