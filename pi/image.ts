@@ -175,7 +175,7 @@ export function registerImage(
     name: "image",
     label: "Image",
     description:
-      "Make a picture from a description, or change pictures this tool made earlier by naming them in `inputs`. The prompt goes to an outside image service, so leave the owner's private details out of it. Each picture is saved to a file and its path is returned; to show a picture to the owner, put it in your reply as a Markdown image with that absolute path. The oldest saved pictures are removed when the store fills up, so copy one you want to keep into your own directory.",
+      "Make a picture from a description, or change pictures this tool made earlier by naming them in `inputs`. The prompt goes to an outside image service, so put the owner's private details in it only when the owner asked for a picture of them. Image models often get text and numbers wrong, so look at the picture before you show it. Each picture is saved to a file and its path is returned; to show a picture to the owner, put it in your reply as a Markdown image with that absolute path. The oldest saved pictures are removed when the store fills up, so copy one you want to keep into your own directory.",
     exposure: searchable ? "deferred" : "direct",
     parameters: {
       type: "object",
