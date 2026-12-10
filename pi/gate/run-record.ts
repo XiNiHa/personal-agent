@@ -1,7 +1,7 @@
 import type { ExtensionContext, UsageRecord } from "@earendil-works/pi-coding-agent";
 import { appendFile } from "node:fs/promises";
 import type { judgeSession } from "../judge.ts";
-import type { Budget } from "../../tools/lib/workspace.ts";
+import type { Budget, ImageConfig } from "../../tools/lib/workspace.ts";
 import { scoped } from "./allowlist.ts";
 import { record, type Call } from "./decider.ts";
 
@@ -25,6 +25,7 @@ export function runRecord(
   limits: Budget | "unreadable" | undefined,
   unattended: (ctx: ExtensionContext, origin: Origin) => boolean,
   project: string | undefined,
+  image: ImageConfig | undefined,
 ) {
   const started = Date.now();
   const thread = process.env.T3CODE_THREAD_ID;
@@ -53,6 +54,14 @@ export function runRecord(
   let budgetBlocks = 0;
   return {
     counters,
+    image,
+    imageLimit() {
+      if (image && counters.tools.image >= image.per_run)
+        return `This run has used its limit of ${image.per_run} image calls.`;
+    },
+    imageCost(cost: number) {
+      counters.cost += cost;
+    },
     delegation(call: Call) {
       switch (call.hostTool) {
         case "delegate_task":

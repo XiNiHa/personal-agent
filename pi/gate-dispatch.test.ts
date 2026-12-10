@@ -181,6 +181,7 @@ test("the deciders are asked in a fixed order and the static table takes what is
   const list = families(
     {
       approver: {},
+      runs: {},
       browser: {},
       requests: requestDecider(undefined, undefined, {
         hostStarted: () => false,
@@ -193,7 +194,7 @@ test("the deciders are asked in a fixed order and the static table takes what is
   );
   assert.deepEqual(
     list.map((decider) => decider.family),
-    ["skills", "browser", "calendar", "kis", "phone", "device", "requests", "table"],
+    ["skills", "browser", "calendar", "kis", "image", "phone", "device", "requests", "table"],
   );
   for (const [name, family] of [
     ["save_skill", "skills"],
@@ -202,6 +203,7 @@ test("the deciders are asked in a fixed order and the static table takes what is
     ["mcp__t3_code__t3_preview_list", "browser"],
     ["calendar_list_events", "calendar"],
     ["kis_assets", "kis"],
+    ["image", "image"],
     ["phone", "phone"],
     [host + "device_list", "device"],
     [host + "device_open", "device"],
@@ -2035,6 +2037,84 @@ for (const [key, limit] of [
     assert.equal((await call("sql", {}))?.reason, "Invalid SQL arguments");
   });
 }
+
+test("image registration, prompt review and per-run limits apply across concurrent calls", async (t) => {
+  const { root, state, tools, emit, call, judged, entries } = await personaSession(t);
+  assert.ok(!tools.has("image"));
+  const image = { models: ["provider/image"], per_run: 2 };
+  await writeFile(join(root, "agent.yaml"), JSON.stringify({ timezone: "UTC", image }));
+  await emit("session_start");
+  assert.equal(tools.get("image")?.exposure, "direct");
+  state.registered = ["tool_search"];
+  await emit("session_start");
+  assert.equal(tools.get("image")?.exposure, "deferred");
+  await emit("before_agent_start");
+  const short = { prompt: "a".repeat(200) };
+  const long = { prompt: "a".repeat(201) };
+  assert.match((await call("image", { ...short, other: true }))!.reason, /Invalid image arguments/);
+  assert.match(
+    (await call("image", { ...short, model: "other/model" }))!.reason,
+    /configured image model/,
+  );
+  assert.equal(await call("image", short), undefined);
+  assert.equal(entries().at(-1)?.rule, "Short image request");
+  assert.equal(judged.length, 0);
+  assert.equal(await call("image", long), undefined);
+  assert.deepEqual(
+    judged.map((review) => review.arguments),
+    [long],
+  );
+  assert.match((await call("image", long))!.reason, /used its limit of 2 image calls/);
+  assert.equal(entries().at(-1)?.decision, "blocked");
+  assert.equal(judged.length, 1);
+  await emit("agent_settled");
+  await emit("before_agent_start");
+  const concurrent = await Promise.all([
+    call("image", short),
+    call("image", short),
+    call("image", short),
+  ]);
+  assert.equal(concurrent.filter((result) => result?.block).length, 1);
+});
+
+test("image cost reaches the run status, unattended budget and summary", async (t) => {
+  const { root, ctx, tools, start, call, emit, status } = await budgetSession(t, { cost: 1 });
+  await writeFile(
+    join(root, "agent.yaml"),
+    JSON.stringify({
+      timezone: "UTC",
+      image: { models: ["provider/image"] },
+      gate: { budget: { cost: 1 } },
+    }),
+  );
+  await emit("session_start");
+  await start();
+  let usage: object | undefined;
+  Object.assign(ctx, {
+    modelRegistry: {
+      getModelOfType: () => ({}),
+      generateImages: () => ({ stopReason: "stop", output: [], usage }),
+    },
+  });
+  const tool = tools.get("image")!;
+  for (usage of [
+    undefined,
+    {},
+    { cost: { total: 0.5 } },
+    { cost: { total: 0.75, totalFromProvider: true } },
+  ]) {
+    const args = { prompt: "A snowy forest" };
+    assert.equal(await call("image", args), undefined);
+    await tool.execute("id", args, undefined, undefined, ctx as never);
+  }
+  assert.match(JSON.stringify(await status()), /cost: \$1.25 of \$1.00/);
+  assert.match((await call("image", { prompt: "A tree" }))!.reason, /used its budget/);
+  assert.match((await call("search", { query: "A tree" }))!.reason, /used its budget/);
+  await emit("agent_settled");
+  const summary = JSON.parse(readFileSync(join(root, ".state/runs.log"), "utf8"));
+  assert.equal(summary.cost, 1.25);
+  assert.equal(summary.tools.image, 4);
+});
 
 test("delegations share one limit and the run reports its configured budget", async (t) => {
   const budget = { minutes: 60, calls: 400, cost: 5, delegations: 2 };

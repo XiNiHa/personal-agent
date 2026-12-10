@@ -57,11 +57,11 @@ const owner: Rule = ["ask", "Owner approval required"];
 const judge: Entry = () => undefined;
 const entries = (names: readonly string[], entry: Entry) =>
   names.map((name): [string, Entry] => [name, entry]);
-const web =
-  (key: string): Entry =>
-  (args) => {
+export const shortRequest =
+  (key: string, reason: string) =>
+  (args: Args): Rule | undefined => {
     const text = args[key];
-    if (typeof text === "string" && text.length <= 200) return allow("Short web request");
+    if (typeof text === "string" && text.length <= 200) return allow(reason);
   };
 // A page has to come inline, where the judge can read it.
 const page: Entry = (args) => {
@@ -74,8 +74,8 @@ const tools = new Map<string, Entry>([
   ...entries(scoped, allow("Scoped tool")),
   ...entries(skillTools, judge),
   ["vault", allow("Vault code requested by trusted tool")],
-  ["fetch", web("url")],
-  ["search", web("query")],
+  ["fetch", shortRequest("url", "Short web request")],
+  ["search", shortRequest("query", "Short web request")],
   [
     "sql",
     (args) => {

@@ -52,6 +52,7 @@ Each assistant is a directory in the workspace and a project in T3 Code. Its ses
 Everything else is off until you set it up:
 
 - **Judge model.** `gate.model` in `agent.yaml` names the model that assesses the calls the gate's rules do not settle. Without it, the session's own model does. `gate.budget` limits a run that nobody attends: its minutes, tool calls, cost and delegations.
+- **Image generation.** List image models under `image.models` to let personas generate pictures and edit their earlier ones. The first model is the default. `image.per_run` limits each run to four calls unless you set it.
 - **Vault**, for secrets that need your authenticator code each time they are used: `harness/install/vault.sh`.
 - **Google Calendar.** Store an OAuth client as the persona's `google-oauth-client-id` and `google-oauth-client-secret` secrets, then run `node harness/tools/calendar-login.ts <persona>`. `calendar.backend` chooses between Google's Calendar MCP server (`mcp`, the default) and the Calendar API (`api`, read-only).
 - **Brokerage.** An assistant can read holdings, assets, filled orders and realised profit from Korea Investment & Securities accounts; it has no way to place an order. List account names under the persona's `kis.accounts`, and store each one's `kis-<name>-app-key`, `kis-<name>-app-secret` and `kis-<name>-account` (the eight-digit account number followed by the two-digit product code) as the persona's secrets.
@@ -70,6 +71,9 @@ gate:
     calls: 400
     cost: 5
     delegations: 8
+image:
+  models: [provider/image-model]
+  per_run: 4
 calendar:
   backend: api
 devices:

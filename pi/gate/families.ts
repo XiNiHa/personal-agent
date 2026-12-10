@@ -2,12 +2,15 @@ import { staticTable } from "./allowlist.ts";
 import { browserDecider, type browserSession } from "../browser-gate.ts";
 import type { Decider } from "./decider.ts";
 import { calendarDecider } from "../google-calendar.ts";
+import { imageDecider } from "../image.ts";
+import type { runRecord } from "./run-record.ts";
 import { kisDecider } from "../kis.ts";
 import type { judgeSession } from "../judge.ts";
 import { deviceDecider, phoneDecider, type phoneSession } from "../phone.ts";
 import type { skillApprovals } from "../skill-tools.ts";
 
 type Session = {
+  runs: { current?: ReturnType<typeof runRecord> };
   approver: ReturnType<typeof judgeSession>;
   requests: Decider;
   browser: ReturnType<typeof browserSession>;
@@ -26,6 +29,7 @@ export function families(
     browserDecider(session.browser),
     calendarDecider(root, persona),
     kisDecider(root, persona),
+    imageDecider(session.runs.current),
     phoneDecider(session),
     deviceDecider(session),
     session.requests,

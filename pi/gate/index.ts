@@ -3,10 +3,11 @@ import {
   type ExtensionAPI,
   type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
+import * as v from "valibot";
 import { appendFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { basename, dirname, join } from "node:path";
-import { workspaceConfig, personaDevices } from "../../tools/lib/workspace.ts";
+import { workspaceConfig, personaDevices, PersonaName } from "../../tools/lib/workspace.ts";
 import { concealed, decide, hostTool } from "./allowlist.ts";
 import { browserSession } from "../browser-gate.ts";
 import { capture, replacement } from "./capture.ts";
@@ -14,6 +15,7 @@ import { claimant, record, type Call, type Claim } from "./decider.ts";
 import { families } from "./families.ts";
 import { loadedHint } from "./loaded-tools.ts";
 import calendar, { calendarDecision } from "../google-calendar.ts";
+import { registerImage } from "../image.ts";
 import kis from "../kis.ts";
 import { harnessVersion, versionCheck } from "./harness-version.ts";
 import { hostAliases, withoutHostAliases } from "./host-aliases.ts";
@@ -184,6 +186,7 @@ export default function gate(
         root && !config ? "unreadable" : config?.gate?.budget,
         approver.unattended,
         persona ? config?.personas?.[persona]?.project : undefined,
+        v.is(PersonaName, persona) ? config?.image : undefined,
       );
       for (const usage of runs.early.splice(0)) runs.current.spend(usage);
       runs.current.context(ctx);
@@ -297,6 +300,8 @@ export default function gate(
           console.error("Cannot load agent.yaml. Phone access is disabled.");
       });
       if (config) {
+        if (config.image && v.is(PersonaName, persona))
+          registerImage(pi, root, persona, config.image.models, () => session.runs.current);
         const grants = personaDevices(config, basename(cwd));
         if (grants.size) {
           session.phone = createPhone(grants, root, basename(cwd), session.approver);

@@ -81,6 +81,13 @@ const PersonaConfig = v.nullable(
     calendar: v.optional(v.object({ read_without_asking: v.optional(v.array(v.string())) })),
   }),
 );
+const modelSpec = v.pipe(v.string(), v.regex(/^[^/\s]+\/[^\s/]+(?:\/[^\s/]+)*$/));
+const positiveInteger = v.pipe(v.number(), v.safeInteger(), v.minValue(1));
+const ImageConfig = v.strictObject({
+  models: v.pipe(v.array(modelSpec), v.minLength(1)),
+  per_run: v.optional(positiveInteger, 4),
+});
+export type ImageConfig = v.InferOutput<typeof ImageConfig>;
 const wholeLimit = v.optional(v.pipe(v.number(), v.integer(), v.minValue(1)));
 const Budget = v.strictObject({
   minutes: wholeLimit,
@@ -140,9 +147,10 @@ export const Config = v.pipe(
     gate: v.optional(
       v.object({
         budget: v.optional(Budget),
-        model: v.optional(v.pipe(v.string(), v.regex(/^[^/\s]+\/[^\s/]+(?:\/[^\s/]+)*$/))),
+        model: v.optional(modelSpec),
       }),
     ),
+    image: v.optional(ImageConfig),
     language: v.optional(v.string()),
     secrets: v.optional(v.object({ recipients: v.optional(v.array(v.string())) })),
   }),
