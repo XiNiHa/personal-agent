@@ -1,3 +1,4 @@
+import { types } from "node:util";
 import { record } from "./decider.ts";
 
 // Whether a value is JSON data and nothing else, so that its JSON text says everything it holds.
@@ -14,15 +15,16 @@ function plain(value: unknown): boolean {
       return false;
   }
   if (value === null) return true;
+  if (types.isProxy(value)) return false;
   const array = Array.isArray(value);
   if (Object.getPrototypeOf(value) !== (array ? Array.prototype : Object.prototype)) return false;
   if (Object.getOwnPropertySymbols(value).length) return false;
-  if (!array) return Object.values(value).every(plain);
-  const keys = Object.keys(value);
+  const fields = Object.entries(Object.getOwnPropertyDescriptors(value));
+  if (array && fields.pop()?.[0] !== "length") return false;
   return (
-    keys.length === value.length &&
-    keys.every((key, index) => key === String(index)) &&
-    value.every(plain)
+    fields.every(([, field]) => field.enumerable && "value" in field && plain(field.value)) &&
+    (!array ||
+      (fields.length === value.length && fields.every(([key], index) => key === String(index))))
   );
 }
 
@@ -43,21 +45,42 @@ export function capture(event: { input: unknown }) {
   }
 }
 
+function freeze(value: unknown) {
+  if (typeof value !== "object" || value === null) return;
+  Object.values(value).forEach(freeze);
+  Object.freeze(value);
+}
+
+// A handler that runs after the gate could otherwise change what the tool runs with. Frozen, the
+// host's object stays what was audited.
+export function pin(host: unknown, json: string) {
+  try {
+    if (capture({ input: host }).json !== json) return false;
+    freeze(host);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function replacement(host: unknown, prepared: { input: unknown }) {
   const target = record(host);
   const { json, input } = capture(prepared);
   const descriptors = Object.getOwnPropertyDescriptors(record(input));
-  if (
-    !Object.isExtensible(target) ||
-    Object.values(Object.getOwnPropertyDescriptors(target)).some((field) => !field.configurable)
-  )
-    throw new Error("Tool input cannot be replaced");
   return {
     json,
     input,
     apply() {
-      for (const key of Object.getOwnPropertyNames(target)) delete target[key];
-      Object.defineProperties(target, descriptors);
+      try {
+        const fields = Object.values(Object.getOwnPropertyDescriptors(target));
+        if (!Object.isExtensible(target) || fields.some((field) => !field.configurable))
+          return false;
+        for (const key of Object.getOwnPropertyNames(target)) delete target[key];
+        Object.defineProperties(target, descriptors);
+      } catch {
+        return false;
+      }
+      return pin(target, json);
     },
   };
 }

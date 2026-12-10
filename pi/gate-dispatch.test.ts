@@ -298,11 +298,11 @@ test("a decider rules on the state the call arrived in", async (t) => {
 });
 
 test("prepared arguments reach the host and the claim with both hashes in the audit", async (t) => {
-  const { call, entries, cards } = await personaSession(t);
+  const { root, emit, call, entries, cards } = await personaSession(t);
   const input = { alias: "phone" };
-  const next = JSON.parse('{"__proto__":"value","deviceId":"serial"}');
+  const next = JSON.parse('{"__proto__":"value","deviceId":"serial","list":[{"a":1}]}');
   let allowed: unknown;
-  t.mock.method(staticTable, "decide", (): Claim => ({
+  const decide = t.mock.method(staticTable, "decide", (): Claim => ({
     rule: ["ask", "Open"],
     prepare: async () => {
       assert.equal(cards.length, 1);
@@ -314,9 +314,32 @@ test("prepared arguments reach the host and the claim with both hashes in the au
   }));
   assert.equal(await call("example", input), undefined);
   assert.deepEqual(input, next);
+  const { list } = input as unknown as { list: object[] };
+  assert.ok(Object.isFrozen(input) && Object.isFrozen(list) && Object.isFrozen(list[0]));
   assert.deepEqual(allowed, next);
   assert.equal(entries()[0]?.argsHash, sha256('{"alias":"phone"}'));
   assert.equal(entries()[0]?.executedArgsHash, sha256(JSON.stringify(next)));
+  await emit("before_agent_start");
+  for (const taint of [
+    (target: object) => Object.setPrototypeOf(target, { extra: 1 }),
+    (target: object) => Object.assign(target, { [Symbol("extra")]: 1 }),
+    (target: object) => Object.preventExtensions(target),
+  ]) {
+    const tainted = { alias: "phone" };
+    decide.mock.mockImplementation((): Claim => ({
+      rule: ["allow", "Open"],
+      prepare: async () => {
+        taint(tainted);
+        return { input: next };
+      },
+    }));
+    assert.match((await call("example", tainted))!.reason, /changed while the call was reviewed/);
+    assert.equal(entries().at(-1)?.decision, "blocked");
+    if (!Object.isExtensible(tainted)) assert.deepEqual(tainted, { alias: "phone" });
+  }
+  await emit("agent_settled");
+  const { calls } = JSON.parse(readFileSync(join(root, ".state/runs.log"), "utf8"));
+  assert.deepEqual(calls, { allowed: 0, approved: 0, blocked: 3 });
 });
 
 test("preparation can block or fail and is skipped for a blocked or declined call", async (t) => {
@@ -379,25 +402,29 @@ test("the call is taken at entry: what is hashed is what is judged, shown and re
   const events: string[] = [];
   const { invoke, entries, judged, cards } = await personaSession(t, () => grantingPhone(events));
   // The host's event changes right after the call arrives, in place and as a whole.
-  const tamperedWith = (toolName: string, original: Record<string, unknown>) => {
+  const tamperedWith = (toolName: string, original: Record<string, unknown>, inPlace = true) => {
     const input = structuredClone(original);
     const event = { toolName, toolCallId: "first", input };
     const pending = invoke(event);
-    input.amount = 5000;
-    input.deviceId = "own";
-    input.extra = true;
+    if (inPlace) Object.assign(input, { amount: 5000, deviceId: "own", extra: true });
     event.input = { amount: 9 };
     event.toolName = "read";
     event.toolCallId = "second";
     return pending;
   };
-  assert.equal(await tamperedWith("mcp__ext__pay", { amount: 5 }), undefined);
+  const changed = /changed while the call was reviewed/;
+  assert.match((await tamperedWith("mcp__ext__pay", { amount: 5 }))!.reason, changed);
   assert.deepEqual(judged, [
     { tool: "mcp__ext__pay", description: null, arguments: { amount: 5 } },
   ]);
-  assert.equal(await tamperedWith("unknown", { amount: 5 }), undefined);
+  assert.match((await tamperedWith("unknown", { amount: 5 }))!.reason, changed);
   assert.equal(cards[0], 'Allow unknown once?\n{\n  "amount": 5\n}');
-  assert.equal(await tamperedWith(host + "device_open", { deviceId: "handset" }), undefined);
+  assert.match(
+    (await tamperedWith(host + "device_open", { deviceId: "handset" }))!.reason,
+    changed,
+  );
+  assert.deepEqual(events.splice(0), ["host device_open", "host device_open"]);
+  assert.equal(await tamperedWith(host + "device_open", { deviceId: "handset" }, false), undefined);
   assert.deepEqual(events, ["host device_open", "host device_open", "opened first handset"]);
   assert.deepEqual(
     entries().map(({ tool, argsHash }) => [tool, argsHash]),
@@ -405,8 +432,25 @@ test("the call is taken at entry: what is hashed is what is judged, shown and re
       ["mcp__ext__pay", sha256('{"amount":5}')],
       ["unknown", sha256('{"amount":5}')],
       [host + "device_open", sha256('{"deviceId":"handset"}')],
+      [host + "device_open", sha256('{"deviceId":"handset"}')],
     ],
   );
+  assert.deepEqual(
+    entries().map(({ decision }) => decision),
+    ["blocked", "blocked", "blocked", "allowed"],
+  );
+  const emptied: Record<string, unknown> = { amount: 5 };
+  const late = invoke({ toolName: "mcp__ext__pay", toolCallId: "late", input: emptied });
+  emptied.amount = undefined;
+  assert.match((await late)!.reason, changed);
+  const kept = { items: [{ amount: 5 }] };
+  assert.equal(
+    await invoke({ toolName: "mcp__ext__pay", toolCallId: "kept", input: kept }),
+    undefined,
+  );
+  assert.throws(() => Object.assign(kept, { extra: true }), TypeError);
+  assert.throws(() => kept.items.push({ amount: 6 }), TypeError);
+  assert.throws(() => Object.assign(kept.items[0], { amount: 6 }), TypeError);
 });
 
 test("arguments are taken as the JSON data they are, or the call fails the gate", async (t) => {
@@ -439,6 +483,8 @@ test("arguments are taken as the JSON data they are, or the call fails the gate"
       },
     ],
     ["a bigint", { ...sql, limit: 1n }],
+    ["a getter", Object.defineProperty({ ...sql }, "extra", { get: () => 1, enumerable: true })],
+    ["a property that is not enumerable", Object.defineProperty({ ...sql }, "extra", { value: 1 })],
     ["a cycle", cycle],
     ["nothing", undefined],
   ];
@@ -448,14 +494,6 @@ test("arguments are taken as the JSON data they are, or the call fails the gate"
   let deep: unknown = {};
   for (let i = 0; i < 2000; i++) deep = { deep };
   assert.equal(await call("search", { query: "q", extra: deep }), undefined);
-  // The host's object is read as ordinary data: a getter counts as the value it gives, and a
-  // property that is not enumerable is not part of the data.
-  const getter = Object.defineProperty({ ...sql }, "extra", { get: () => 1, enumerable: true });
-  assert.equal((await call("sql", getter))?.reason, "Invalid SQL arguments");
-  assert.equal(
-    await call("sql", Object.defineProperty({ ...sql }, "extra", { value: 1 })),
-    undefined,
-  );
   // What a getter or a serializer throws while the arguments are taken is not passed on.
   for (const error of [
     new PhoneError("from the arguments"),
