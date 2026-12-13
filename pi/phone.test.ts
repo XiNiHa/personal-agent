@@ -127,6 +127,7 @@ test("address grants bind the approved serial and protect both forms of the owne
       reached.push([configured, known]);
       return serial;
     },
+    async () => true,
   );
   const connected = (id: string) => ({
     ...result,
@@ -191,7 +192,7 @@ test("address grants bind the approved serial and protect both forms of the owne
   assert.equal(direct.prepare, undefined);
   const named = await claim("work");
   assert.equal(named.rule?.[0], "ask");
-  assert.deepEqual(reached, []);
+  assert.equal(reached.length, 0);
   const prepared = await named.prepare?.();
   assert.ok(prepared && "input" in prepared);
   assert.deepEqual(prepared.input, { hostId: "local", deviceId: id });
@@ -247,6 +248,7 @@ test("a phone opened under its other serial binds only the grants the owner's ca
     undefined,
     undefined,
     async () => "serial",
+    async () => true,
   );
   const claim = await deviceDecider({
     phone: session,
@@ -301,6 +303,7 @@ test("a phone with no configured serial is looked for at its address only", asyn
       known.push(asked);
       return "192.0.2.10:40000";
     },
+    async () => true,
   );
   assert.deepEqual(await session.prepareOpen({ deviceId: "work" })?.(), {
     input: { deviceId: "192.0.2.10:40000" },
@@ -364,6 +367,88 @@ test("an open is settled on the grants it stood for when it was decided", async 
   const rule = async (name: string) =>
     (await session.decide({ device: name, action: "close" }, {} as ExtensionContext)).rule[0];
   assert.equal(await rule("spare"), "block");
+});
+
+test("opening an address-backed phone requires a running ADB server and wakes it via device_list", async (t) => {
+  const { root } = await fixture(t);
+  const address = "192.0.2.10";
+  const grant = { id: "serial", address, ask: true, apps: ["com.example.chat"] };
+  let serverUp = false;
+  let scheduled = true;
+  const reached: { address: string; known?: string; grace?: number }[] = [];
+  const session = phoneSession(
+    new Map([["work", grant]]),
+    root,
+    "worker",
+    judgeSession(async () => ""),
+    undefined,
+    (raw, id, ask) => deviceBinding(raw, id, ask, root),
+    undefined,
+    undefined,
+    async (configured, known, grace) => {
+      reached.push({ address: configured, known, grace });
+      return known;
+    },
+    async () => serverUp,
+  );
+  const decider = deviceDecider({ phone: session, approver: { scheduled: () => scheduled } });
+  const open = () =>
+    decider.decide({
+      name: "mcp__t3-code__device_open",
+      hostTool: "device_open",
+      input: { deviceId: "work" },
+      id: "call",
+      ctx: {} as ExtensionContext,
+    });
+  const listResult = (isError = false) =>
+    session.observe(
+      {
+        content: [{ type: "text", text: JSON.stringify({ devices: [], open: [] }) }],
+        isError,
+      } as ToolResultEvent,
+      "device_list",
+    );
+
+  // Scheduled runs stay blocked on the schedule rule even when ADB is down.
+  const unattended = await open();
+  assert.equal(unattended.rule?.[0], "block");
+  assert.match(unattended.rule?.[1] ?? "", /scheduled run/);
+
+  scheduled = false;
+  // First open while ADB is down blocks before asking the owner and points to device_list.
+  const first = await open();
+  assert.equal(first.rule?.[0], "block");
+  assert.match(first.rule?.[1] ?? "", /ADB server is not running.*device_list/);
+  assert.equal(reached.length, 0);
+
+  // If device_list ran (even with an error) yet ADB is still down, stop asking to call device_list in a loop.
+  await listResult(true);
+  const stillDown = await open();
+  assert.equal(stillDown.rule?.[0], "block");
+  assert.match(stillDown.rule?.[1] ?? "", /still not running/);
+
+  // A fresh attempt asks for device_list again, and once ADB is up it asks and passes grace.
+  const retry = await open();
+  assert.equal(retry.rule?.[0], "block");
+  assert.match(retry.rule?.[1] ?? "", /device_list/);
+  await listResult();
+  serverUp = true;
+  const ready = await open();
+  assert.equal(ready.rule?.[0], "ask");
+  const prepared = await ready.prepare?.();
+  assert.deepEqual(prepared, { input: { deviceId: "serial" } });
+  assert.equal(reached.length, 1);
+  assert.equal(reached[0].address, address);
+  assert.equal(reached[0].known, "serial");
+  assert.ok((reached[0].grace ?? 0) > 0);
+
+  // If ADB goes down after approval before prepare runs, report ADB down instead of wireless debugging.
+  const approved = await open();
+  assert.equal(approved.rule?.[0], "ask");
+  serverUp = false;
+  const died = await approved.prepare?.();
+  assert.ok(died && "block" in died);
+  assert.match(died.block, /ADB server is not running/);
 });
 
 const png = Buffer.from(

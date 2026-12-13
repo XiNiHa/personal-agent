@@ -62,9 +62,10 @@ export async function debugPort(
   { from, to } = ephemeral,
   { sockets, answer, first, whole } = patience,
   dial: Dial = connect,
+  signal?: AbortSignal,
 ) {
   // A name could lead this search to one host and the adb server to another.
-  if (!isIPv4(address)) return;
+  if (!isIPv4(address) || signal?.aborted) return;
   const live = new Set<Socket>();
   let next = from + 1;
   let found: number | undefined;
@@ -72,6 +73,7 @@ export async function debugPort(
     next = to + 1;
     for (const socket of live) socket.destroy();
   };
+  signal?.addEventListener("abort", stop, { once: true });
   const deadline = setTimeout(stop, whole);
   async function sweep() {
     while (next <= to) {
@@ -84,26 +86,85 @@ export async function debugPort(
   try {
     // An address that is not there would keep every probe waiting, so one probe asks first.
     const opening = await probe(address, from, first, dial, live);
+    if (signal?.aborted) return;
     if (opening !== "other") return opening === "adb" ? from : undefined;
     await Promise.all(Array.from({ length: sockets }, sweep));
-    return found;
+    return signal?.aborted ? undefined : found;
   } finally {
     clearTimeout(deadline);
+    signal?.removeEventListener("abort", stop);
     stop();
   }
 }
 
-const steps = { attached: adbAttached, find: debugPort, attach: adbConnect, detach: adbDisconnect };
+export type ReachSteps = {
+  attached?: () => Promise<string[]>;
+  find?: (address: string, signal?: AbortSignal) => Promise<number | undefined>;
+  attach?: (target: string) => Promise<boolean>;
+  detach?: (target: string) => Promise<void>;
+  poll?: number;
+  grace?: number;
+};
 
 export async function reachPhone(
   address: string,
   known?: string,
-  { attached, find, attach, detach } = steps,
+  {
+    attached = adbAttached,
+    find = (target, signal) => debugPort(target, ephemeral, patience, connect, signal),
+    attach = adbConnect,
+    detach = adbDisconnect,
+    poll = 250,
+    grace = 0,
+  }: ReachSteps = {},
 ) {
+  const hasKnown = async () =>
+    known !== undefined && (await attached().catch(() => [] as string[])).includes(known);
   // On the owner's own network adb finds the phone by itself, under the serial the owner configured.
-  if (known !== undefined && (await attached().catch(() => [] as string[])).includes(known))
-    return known;
-  const port = await find(address).catch(() => undefined);
+  if (await hasKnown()) return known;
+  const ac = new AbortController();
+  const search = Promise.resolve()
+    .then(() => find(address, ac.signal))
+    .catch(() => undefined);
+  let port: number | undefined;
+  if (known === undefined) {
+    port = await search;
+  } else {
+    let wake: (() => void) | undefined;
+    let searchDone = false;
+    let searchFound = false;
+    const deadline = Date.now() + grace;
+    void search.then((result) => {
+      searchDone = true;
+      searchFound = result !== undefined;
+      wake?.();
+    });
+    const pause = (ms: number) =>
+      new Promise<void>((resolve) => {
+        const timer = setTimeout(() => {
+          wake = undefined;
+          resolve();
+        }, ms);
+        wake = () => {
+          clearTimeout(timer);
+          wake = undefined;
+          resolve();
+        };
+      });
+    for (;;) {
+      if (searchFound) break;
+      const remaining = deadline - Date.now();
+      if (searchDone && remaining <= 0) break;
+      await pause(searchDone ? Math.min(poll, remaining) : poll);
+      if (searchFound) break;
+      if (await hasKnown()) {
+        ac.abort();
+        await search;
+        return known;
+      }
+    }
+    port = await search;
+  }
   if (port === undefined) return;
   const target = address + ":" + port;
   if (await attach(target).catch(() => false)) return target;

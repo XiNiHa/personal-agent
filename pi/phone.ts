@@ -13,7 +13,7 @@ import * as v from "valibot";
 import { parse } from "../tools/lib/parse.ts";
 import { PackageName, type personaDevices } from "../tools/lib/workspace.ts";
 import { reachPhone } from "./phone-reach.ts";
-import { adbShell } from "./adb.ts";
+import { adbReady, adbShell } from "./adb.ts";
 import { markPoint, maxPngBytes } from "./png-mark.ts";
 import { decide } from "./gate/allowlist.ts";
 import { record, type Decider } from "./gate/decider.ts";
@@ -361,6 +361,11 @@ type Bound = {
 type Content =
   | { type: "text"; text: string }
   | { type: "image"; data: string; mimeType: "image/png" };
+const adbNotRunning =
+  "The local ADB server is not running. Call the host's `device_list` first to start it, then call `device_open` again. A tool that is in your tool list needs no search.";
+const adbStillNotRunning =
+  "The local ADB server is still not running. Ask the owner to check Android device tools on the host.";
+const mDNSGraceMs = 3000;
 const text = (value: string): Content => ({ type: "text", text: value });
 const changed = () => new PhoneError("Phone screen changed. Take a new screenshot and try again.");
 const screenChanged = () => new PhoneError("Phone screen changed. Read the screen first.");
@@ -383,7 +388,12 @@ export function phoneSession(
   bind = deviceBinding,
   temp = privateTemp,
   shell: (serial: string, command: string) => Promise<unknown> = adbShell,
-  reach = reachPhone,
+  reach: (address: string, known?: string, grace?: number) => Promise<string | undefined> = (
+    address,
+    known,
+    grace,
+  ) => reachPhone(address, known, { grace }),
+  ready: () => Promise<boolean> = adbReady,
 ) {
   async function run(target: Target, args: string[], takeOver = false) {
     try {
@@ -478,6 +488,9 @@ export function phoneSession(
     frame(await run(d.target, ["snapshot"]), app.package, false).text;
   const permits = new Map<string, { args: string; execute: () => Promise<Content[]> }>();
   const opens = new Map<string, { id: string; approved: string[] }>();
+  let awaitingAdbWake = false;
+  let adbWokenByList = false;
+  let adbWokenAt = 0;
   function matchingGrants(id: string, byName = true) {
     const configured = byName ? grants.get(id)?.address : undefined;
     if (configured) return [...grants].filter(([, grant]) => grant.address === configured);
@@ -501,6 +514,11 @@ export function phoneSession(
   }
   function observeList(event: ToolResultEvent) {
     serials.clear();
+    const waking = awaitingAdbWake;
+    if (waking) {
+      awaitingAdbWake = false;
+      adbWokenByList = true;
+    }
     try {
       if (event.isError) throw new PhoneError("Device list failed.");
       const raw = JSON.parse(event.content.find((part) => part.type === "text")?.text ?? "null");
@@ -527,6 +545,9 @@ export function phoneSession(
             booted: false,
             physical: true,
           });
+      }
+      if (waking || [...grants].some(([name, grant]) => grant.address && !listedNames.has(name))) {
+        adbWokenAt = Date.now();
       }
       return { content: [text(JSON.stringify({ devices: visible, open }))], details: {} };
     } catch {
@@ -608,18 +629,45 @@ export function phoneSession(
   }
   return {
     hostDecision,
+    async checkReady(args: unknown) {
+      if (!v.is(openArgs, args)) return;
+      if (!grants.get(args.deviceId)?.address) return;
+      if (await ready()) {
+        awaitingAdbWake = false;
+        adbWokenByList = false;
+        return;
+      }
+      if (adbWokenByList) {
+        adbWokenByList = false;
+        return adbStillNotRunning;
+      }
+      awaitingAdbWake = true;
+      return adbNotRunning;
+    },
     prepareOpen(args: unknown) {
       if (!v.is(openArgs, args)) return;
       const grant = grants.get(args.deviceId);
       if (!grant?.address) return;
       const { address, id } = grant;
       return async () => {
-        const serial = await reach(address, id);
-        if (serial === undefined)
+        if (!(await ready())) {
+          awaitingAdbWake = true;
+          adbWokenByList = false;
+          return { block: adbNotRunning };
+        }
+        const grace = Math.max(0, adbWokenAt + mDNSGraceMs - Date.now());
+        const serial = await (grace ? reach(address, id, grace) : reach(address, id));
+        if (serial === undefined) {
+          if (!(await ready())) {
+            awaitingAdbWake = true;
+            adbWokenByList = false;
+            return { block: adbNotRunning };
+          }
           return {
             block:
               "The owner's phone could not be reached. Wireless debugging may be off. Tell the owner, and try again when they say it is on.",
           };
+        }
         return { input: { ...args, deviceId: serial } };
       };
     },
@@ -682,6 +730,8 @@ export function phoneSession(
     clear() {
       permits.clear();
       opens.clear();
+      awaitingAdbWake = false;
+      adbWokenByList = false;
     },
     async cleanup(idle = false) {
       const distinct = new Map([...devices].map(([name, d]) => [d, name]));
@@ -935,7 +985,7 @@ export function deviceDecider(session: Holder): Decider {
   return {
     family: "device",
     claims: ({ hostTool }) => deviceTools.includes(hostTool),
-    decide({ name, hostTool, input, ctx }) {
+    async decide({ name, hostTool, input, ctx }) {
       const args = record(input);
       const scheduled = () => session.approver.scheduled(ctx);
       // The session gets its phone while it starts, so the phone is looked up each time.
@@ -946,6 +996,10 @@ export function deviceDecider(session: Holder): Decider {
       const ruled = rule();
       const approved = grants();
       const settled = JSON.stringify([ruled, approved]);
+      if (hostTool === "device_open" && ruled?.[0] === "ask") {
+        const block = await session.phone?.checkReady?.(args);
+        if (block) return { rule: ["block", block] };
+      }
       return {
         rule: ruled,
         // The device list and the bindings can change while a call is reviewed.

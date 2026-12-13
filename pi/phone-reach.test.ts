@@ -227,3 +227,87 @@ test("reaching prefers the serial adb already holds, then attaches the found por
     assert.deepEqual(calls, []);
   }
 });
+
+test("aborting debugPort ends the search and releases every socket", async () => {
+  const absent = fake(() => "absent");
+  const ac = new AbortController();
+  const started = Date.now();
+  const pending = debugPort(
+    "192.0.2.10",
+    range,
+    { sockets: 4, answer: 5000, first: 60_000, whole: 60_000 },
+    absent.dial,
+    ac.signal,
+  );
+  setTimeout(() => ac.abort(), 20);
+  assert.equal(await pending, undefined);
+  assert.ok(Date.now() - started < 5000);
+  assert.equal(absent.live(), 0);
+  assert.equal(
+    await debugPort(
+      "192.0.2.10",
+      range,
+      { sockets: 4, answer: 5000, first: 60_000, whole: 60_000 },
+      absent.dial,
+      ac.signal,
+    ),
+    undefined,
+  );
+  assert.deepEqual(absent.dialled, [40_000]);
+});
+
+test("reaching catches a known serial that appears while probing or during the grace window", async () => {
+  let held: string[] = [];
+  let aborted = false;
+  const duringProbe = reachPhone("192.0.2.10", "serial", {
+    attached: async () => held,
+    find: async (_address, signal) =>
+      new Promise<number | undefined>((resolve) => {
+        const timer = setTimeout(() => resolve(undefined), 5000);
+        signal?.addEventListener(
+          "abort",
+          () => {
+            aborted = true;
+            clearTimeout(timer);
+            resolve(undefined);
+          },
+          { once: true },
+        );
+      }),
+    attach: async () => false,
+    detach: async () => {},
+    poll: 10,
+  });
+  setTimeout(() => {
+    held = ["serial"];
+  }, 25);
+  assert.equal(await duringProbe, "serial");
+  assert.equal(aborted, true);
+
+  held = [];
+  const duringGrace = reachPhone("192.0.2.10", "serial", {
+    attached: async () => held,
+    find: async () => undefined,
+    attach: async () => false,
+    detach: async () => {},
+    poll: 10,
+    grace: 200,
+  });
+  setTimeout(() => {
+    held = ["serial"];
+  }, 30);
+  assert.equal(await duringGrace, "serial");
+
+  held = [];
+  assert.equal(
+    await reachPhone("192.0.2.10", "serial", {
+      attached: async () => held,
+      find: async () => undefined,
+      attach: async () => false,
+      detach: async () => {},
+      poll: 10,
+      grace: 30,
+    }),
+    undefined,
+  );
+});

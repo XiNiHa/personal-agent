@@ -68,6 +68,15 @@ export async function adbConnect(target: string, port = 5037) {
   return answer === "connected to " + target || answer === "already connected to " + target;
 }
 
+export async function adbReady(port = 5037) {
+  try {
+    await converse(port, 2000, ["host:version"], ({ message }) => message());
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export async function adbAttached(port = 5037) {
   const listing = await converse(port, 5000, ["host:devices"], ({ message }) => message());
   return listing

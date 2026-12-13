@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import { createServer } from "node:net";
 import { test } from "node:test";
-import { adbAttached, adbConnect, adbDisconnect, adbShell } from "./adb.ts";
+import { adbAttached, adbConnect, adbDisconnect, adbReady, adbShell } from "./adb.ts";
 
 test("ADB exchanges framed requests and handles fragmented replies", async (t) => {
   for (const [transport, shell, expected] of [
@@ -96,4 +96,24 @@ test("ADB attaches and drops a device by its address", async (t) => {
     "0020host:disconnect:192.0.2.10:40000",
     ...Array(2).fill("000chost:devices"),
   ]);
+});
+
+test("adbReady reports whether the local ADB server answers host:version", async () => {
+  const requests: string[] = [];
+  const replies = ["OKAY00040029", "FAIL0004down"];
+  const server = createServer((socket) =>
+    socket.once("data", (chunk) => {
+      requests.push(chunk.toString());
+      socket.end(replies[requests.length - 1]);
+    }),
+  );
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+  assert.equal(await adbReady(address.port), true);
+  assert.equal(await adbReady(address.port), false);
+  await new Promise<void>((resolve) => server.close(() => resolve()));
+  assert.equal(await adbReady(address.port), false);
+  assert.deepEqual(requests, ["000chost:version", "000chost:version"]);
 });
