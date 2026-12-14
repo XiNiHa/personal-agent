@@ -14,6 +14,19 @@ harness="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 workspace="$(readlink -m "${1:-$harness/..}")"
 [ -f "$workspace/agent.yaml" ] || fail "no workspace at $workspace"
 node="$(node -p process.execPath)" || fail "node is not on PATH"
+# process.execPath resolves symlinks to a versioned mise directory that disappears on upgrade;
+# point the unit at mise's global symlink instead so updates keep working.
+mise_data="${MISE_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/mise}"
+if [ -d "$mise_data/installs/node" ]; then
+  mise_installs="$(readlink -f "$mise_data/installs/node")"
+  if [[ "$node" == "$mise_installs"/* ]]; then
+    if [ -x "$mise_installs/global/bin/node" ]; then
+      node="$mise_installs/global/bin/node"
+    elif command -v mise >/dev/null && global_node="$(mise -C / which node 2>/dev/null)" && [ -x "$global_node" ]; then
+      node="$global_node"
+    fi
+  fi
+fi
 t3="$(command -v t3 || echo "$HOME/.t3/bin/t3")"
 [ -x "$t3" ] || fail "the host application's command line is not at $t3"
 for tool in flock age; do
