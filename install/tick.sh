@@ -27,7 +27,13 @@ if [ -d "$mise_data/installs/node" ]; then
     fi
   fi
 fi
-t3="$(command -v t3 || echo "$HOME/.t3/bin/t3")"
+t3="$(command -v t3 || true)"
+# Prefer the managed runtime shim over the desktop app wrapper (~/.t3/bin/t3), which can
+# drift ahead of the running server when the desktop package updates independently.
+if { [ -z "$t3" ] || [ "$t3" = "$HOME/.t3/bin/t3" ]; } && [ -x "$HOME/.local/bin/t3" ]; then
+  t3="$HOME/.local/bin/t3"
+fi
+t3="${t3:-$HOME/.t3/bin/t3}"
 [ -x "$t3" ] || fail "the host application's command line is not at $t3"
 for tool in flock age; do
   [ -x "/usr/bin/$tool" ] || [ -x "/usr/local/bin/$tool" ] || fail "$tool is not installed"
