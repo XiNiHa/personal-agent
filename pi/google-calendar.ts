@@ -253,6 +253,7 @@ export default function calendar(
     const exposure = searchable ? "deferred" : "direct";
     const startupConfig = await workspaceConfig(root).catch(() => undefined);
     if (!startupConfig) return warn();
+    if (startupConfig.personas?.[persona]?.fastmail) return;
     if (calendarBackend(startupConfig) === "api") {
       for (const tool of apiTools)
         pi.registerTool({

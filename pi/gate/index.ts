@@ -14,6 +14,7 @@ import { capture, pin, replacement } from "./capture.ts";
 import { claimant, record, type Call, type Claim } from "./decider.ts";
 import { families } from "./families.ts";
 import { loadedHint } from "./loaded-tools.ts";
+import fastmail, { fastmailSession } from "../fastmail.ts";
 import calendar, { calendarDecision } from "../google-calendar.ts";
 import { registerImage } from "../image.ts";
 import kis from "../kis.ts";
@@ -131,6 +132,7 @@ export default function gate(
       requests: requestDecider(root, persona, approver),
       phone: undefined as ReturnType<typeof phoneSession> | undefined,
       browser: browserSession(approver, profile),
+      fastmail: fastmailSession(root, persona),
     };
   };
   type Session = ReturnType<typeof startSession>;
@@ -271,6 +273,7 @@ export default function gate(
   sandboxTools(pi, dir);
   trustedTools(pi, dir, root, undefined, (ctx) => session.approver.beginDue(ctx));
   calendar(pi);
+  fastmail(pi);
   kis(pi);
   pi.on("session_start", async (_event, ctx) => {
     polling.start(ctx, () => {

@@ -78,6 +78,7 @@ const PersonaConfig = v.nullable(
     ),
     devices: v.optional(v.record(DeviceName, v.strictObject({ apps: v.array(AppEntry) }))),
     kis: v.optional(v.strictObject({ accounts: v.array(KisAccount) })),
+    fastmail: v.optional(v.boolean()),
     calendar: v.optional(v.object({ read_without_asking: v.optional(v.array(v.string())) })),
   }),
 );

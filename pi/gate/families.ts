@@ -1,6 +1,7 @@
 import { staticTable } from "./allowlist.ts";
 import { browserDecider, type browserSession } from "../browser-gate.ts";
 import type { Decider } from "./decider.ts";
+import type { fastmailSession } from "../fastmail.ts";
 import { calendarDecider } from "../google-calendar.ts";
 import { imageDecider } from "../image.ts";
 import type { runRecord } from "./run-record.ts";
@@ -14,6 +15,7 @@ type Session = {
   approver: ReturnType<typeof judgeSession>;
   requests: Decider;
   browser: ReturnType<typeof browserSession>;
+  fastmail: ReturnType<typeof fastmailSession>;
   phone?: ReturnType<typeof phoneSession>;
 };
 
@@ -28,6 +30,7 @@ export function families(
     skills.decider(session.approver),
     browserDecider(session.browser),
     calendarDecider(root, persona),
+    session.fastmail,
     kisDecider(root, persona),
     imageDecider(session.runs.current),
     phoneDecider(session),

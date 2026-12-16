@@ -12,6 +12,7 @@ import { claimant, record, type Call, type Claim } from "./gate/decider.ts";
 import { families } from "./gate/families.ts";
 import { confirmRequest, requestDecider } from "./requests.ts";
 import gate from "./gate/index.ts";
+import { fastmailSession } from "./fastmail.ts";
 import { PhoneError, phoneSession } from "./phone.ts";
 import { SkillError, skillApprovals } from "./skill-tools.ts";
 
@@ -183,6 +184,7 @@ test("the deciders are asked in a fixed order and the static table takes what is
       approver: {},
       runs: {},
       browser: {},
+      fastmail: fastmailSession(),
       requests: requestDecider(undefined, undefined, {
         hostStarted: () => false,
         unattended: () => false,
@@ -194,7 +196,18 @@ test("the deciders are asked in a fixed order and the static table takes what is
   );
   assert.deepEqual(
     list.map((decider) => decider.family),
-    ["skills", "browser", "calendar", "kis", "image", "phone", "device", "requests", "table"],
+    [
+      "skills",
+      "browser",
+      "calendar",
+      "fastmail",
+      "kis",
+      "image",
+      "phone",
+      "device",
+      "requests",
+      "table",
+    ],
   );
   for (const [name, family] of [
     ["save_skill", "skills"],
@@ -202,6 +215,8 @@ test("the deciders are asked in a fixed order and the static table takes what is
     [host + "preview_open", "browser"],
     ["mcp__t3_code__t3_preview_list", "browser"],
     ["calendar_list_events", "calendar"],
+    ["mcp__fastmail__search_email", "fastmail"],
+    ["search", "fastmail"],
     ["kis_assets", "kis"],
     ["image", "image"],
     ["phone", "phone"],
