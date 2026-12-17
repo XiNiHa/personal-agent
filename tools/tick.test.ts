@@ -296,3 +296,56 @@ for (const scenario of ["plain string", "missing thread", "failed listing"]) {
     );
   });
 }
+
+const run = (origin = "owner", thread = "target", minute = "00") =>
+  JSON.stringify({ at: `2026-12-03T12:${minute}:00.000Z`, origin, thread }) + "\n";
+
+async function idleFixture(t: TestContext) {
+  const f = await wakeFixture(t, { url: wakeUrl, thread: "target" });
+  await f.listing("completed");
+  await mkdir(join(f.workspace, ".state"));
+  return { ...f, log: join(f.workspace, ".state/runs.log") };
+}
+
+test("a conversation in the wake thread holds routines until it has been quiet for half an hour", async (t) => {
+  const f = await idleFixture(t);
+  await writeFile(f.log, run() + "{cut off\n");
+  await f.tick(0);
+  await f.tick(29);
+  assert.deepEqual(await f.requests(), []);
+  await assert.rejects(access(join(f.workspace, ".state/due.json")), { code: "ENOENT" });
+  assert.deepEqual(JSON.parse(await readFile(join(f.workspace, ".state/watch.json"), "utf8")), {});
+  await f.tick(30);
+  assert.deepEqual(await f.requests(), [[wakeUrl, { persona: "reader" }]]);
+});
+
+for (const [name, origin, thread, minute] of [
+  ["a scheduled run", "scheduler", "target", "00"],
+  ["a conversation in another thread", "owner", "other", "00"],
+  ["a run dated in the future", "owner", "target", "20"],
+])
+  test(`${name} does not hold a wake`, async (t) => {
+    const f = await idleFixture(t);
+    await writeFile(f.log, run(origin, thread, minute));
+    await f.tick(10);
+    assert.deepEqual(await f.requests(), [[wakeUrl, { persona: "reader" }]]);
+  });
+
+test("a due reminder wakes the persona during a conversation", async (t) => {
+  const f = await idleFixture(t);
+  await writeFile(f.log, run());
+  await writeFile(join(f.persona, "tasks.md"), "- [ ] 2026-12-03 12:05 call the dentist\n");
+  await f.tick(0);
+  assert.deepEqual(await f.requests(), []);
+  await f.tick(5);
+  assert.deepEqual(await f.requests(), [[wakeUrl, { persona: "reader" }]]);
+});
+
+test("a run log that is a link is not followed and leaves the wake alone", async (t) => {
+  const f = await idleFixture(t);
+  const outside = join(f.workspace, "outside");
+  await writeFile(outside, run());
+  await symlink(outside, f.log);
+  await f.tick(5);
+  assert.deepEqual(await f.requests(), [[wakeUrl, { persona: "reader" }]]);
+});

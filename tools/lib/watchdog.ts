@@ -75,6 +75,27 @@ export function wakeThread(output: string, id: string) {
   return thread && { busy: busyStatuses.has(thread.status), link: thread.link };
 }
 
+const OwnerRun = v.fallback(
+  v.nullable(
+    v.pipe(
+      v.string(),
+      v.parseJson(),
+      v.object({ origin: v.literal("owner"), thread: v.string(), at: v.string() }),
+    ),
+  ),
+  null,
+);
+const conversationPause = 30 * 60_000;
+
+export function inConversation(runs: string, thread: string, now: number) {
+  return runs.split("\n").some((line) => {
+    const run = parse(OwnerRun, line, "run log");
+    if (run?.thread !== thread) return false;
+    const since = now - Date.parse(run.at);
+    return since >= 0 && since < conversationPause;
+  });
+}
+
 export function stuckThreads(output: string): StuckThread[] {
   return parse(Listed, JSON.parse(output), "thread list")
     .filter(({ status, settled }) => !settled && (status === "waiting" || status === "failed"))

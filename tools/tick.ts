@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { constants } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { parseArgs, promisify } from "node:util";
@@ -10,6 +11,7 @@ import { list, recordAttempts } from "./lib/scheduler.ts";
 import {
   WatchStateFile,
   awaitsOwner,
+  inConversation,
   messages,
   observe,
   stuckThreads,
@@ -170,6 +172,20 @@ async function collect(root: string, dry: boolean | undefined, override?: number
             link: thread.link,
           });
         continue;
+      }
+    }
+    // A wake starts a fresh session, which ends a conversation the owner is having in the thread.
+    // A reminder has a time the owner chose, so it goes out anyway.
+    if (typeof hook === "object" && !items.some(({ id }) => id.startsWith("reminder:"))) {
+      try {
+        // Read after the listing, so that a run which ends in between is seen by one of the two.
+        const runs = await optionalFile(
+          join(root, ".state/runs.log"),
+          constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+        );
+        if (inConversation(runs, hook.thread, override ?? Date.now())) continue;
+      } catch (error) {
+        problem("runs", `Cannot read the run log: ${message(error)}`);
       }
     }
     if (dry) continue;

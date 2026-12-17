@@ -9,9 +9,9 @@ import { parse } from "./parse.ts";
 import { reminders } from "./scheduler.ts";
 import type { Routine, Schedule, State } from "./scheduler.ts";
 
-export async function optionalFile(path: string) {
+export async function optionalFile(path: string, flag?: number) {
   try {
-    return await readFile(path, "utf8");
+    return await readFile(path, { encoding: "utf8", flag });
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return "";
     throw error;
